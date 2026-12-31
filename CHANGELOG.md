@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-Tables in Word files now stay where they are in the document. Before, the app read all the text first and every table after it, so a table lost its heading and notes such as "in thousands". Files that are already in the app or on a shelf keep the old order until they are read again.
+Tables in Word files now stay where they are in the document. Before, the app read all the text first and every table after it, so a table lost its heading and notes such as "in thousands". This also works for a table inside another table.
+
+The app now reads Word headers, footers, numbered notes and text boxes. When Word saves a second copy of a text box for older versions, the app reads it once. PowerPoint reads the title first, then follows the layout where the order is clear.
+
+For a Word or PowerPoint file already in your library, remove the library copy in the console and add the original again. To read those files again on a shelf, run `jr-autorag shelf update NAME --reread-office` with the name of your shelf.
 
 With masking on, models get the same masked text as search. Optimize shows how many exam questions you saved with the other masking setting.
 

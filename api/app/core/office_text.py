@@ -1,4 +1,4 @@
-"""Local-only text extractors for XLSX, PPTX, EML, and HTML files.
+"""Local-only text extractors for DOCX, XLSX, PPTX, EML, and HTML files.
 
 Each extractor accepts raw file bytes and returns ``(text, notes)``, where
 ``notes`` is a bounded list of short plain-language notes describing anything
@@ -31,9 +31,9 @@ from email.utils import getaddresses
 from functools import lru_cache
 from html import unescape
 from html.parser import HTMLParser
-from typing import Any
+from typing import Any, NamedTuple
 
-from .archive_safety import XLSX_NOT_KEPT, UnsafeArchiveError, normalize_archive_member_name, validate_pptx_archive, validate_xlsx_archive
+from .archive_safety import XLSX_NOT_KEPT, UnsafeArchiveError, normalize_archive_member_name, validate_docx_archive, validate_pptx_archive, validate_xlsx_archive
 
 MAX_CELL_CHARS = 32_767
 MAX_DOCUMENT_CHARS = 5_000_000
@@ -465,47 +465,197 @@ class _XlsxSheets:
         return number
 
 
-def extract_docx_text(content: bytes, docx_mod: Any) -> str:
-    """Extract text from a .docx using python-docx or a zip/XML fallback."""
-    if docx_mod:
-        try:
-            doc = docx_mod.Document(io.BytesIO(content))
-            parts = []
-            for block in doc.iter_inner_content():
-                if isinstance(block, docx_mod.text.paragraph.Paragraph):
-                    if block.text.strip():
-                        parts.append(block.text)
-                    continue
-                # No empty line between two tables. What stands on both sides is screened as one.
-                for row in block.rows:
-                    row_text = " | ".join(cell.text.strip() for cell in row.cells)
-                    if row_text.strip(" |"):
-                        parts.append(row_text)
-            combined = "\n".join(parts)
-            if combined.strip():
-                return combined
-        except Exception as exc:
-            print(f"Error extracting Word text: {exc}")
+# ---------------------------------------------------------------------------
+# DOCX
 
-    try:
-        with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            xml_data = archive.read("word/document.xml")
-        root = ET.fromstring(xml_data)
-        namespace = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_REL_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+_PAGE_NUMBER = re.compile(r"(?:page\s*)?\d+(?:\s*(?:of|/)\s*\d+)?", re.I)
+_WORD_WRAPPERS = {_W + tag for tag in ("sdt", "sdtContent", "ins", "moveTo", "customXml")}
+_NOTE_MARKS = {_W + "footnoteReference": "footnote", _W + "endnoteReference": "endnote"}
+
+
+def _word_children(parent: Any) -> Iterator[Any]:
+    """Read content controls and insertions at every level, including rows."""
+    stack = [iter(parent)]
+    while stack:
+        for child in stack[-1]:
+            if child.tag in _WORD_WRAPPERS:
+                stack.append(iter(child))
+                break
+            yield child
+        else:
+            stack.pop()
+
+
+class _WordText:
+    def __init__(self, *, previous: bool = False) -> None:
+        self.previous = previous
+        self.notes: dict[str, dict[str, Any]] = {}
+        self.numbers: dict[str, dict[str, int]] = {"footnote": {}, "endnote": {}}
+        self.remaining = MAX_DOCUMENT_CHARS
+
+    def _count(self, length: int) -> None:
+        self.remaining -= length
+        if self.remaining < 0:
+            raise UnsafeArchiveError("Word file has too much text to read. Split it and add the parts.")
+
+    def _paragraph(self, paragraph: Any, depth: int) -> str:
+        if depth >= _MAX_NESTED_ROWS:
+            raise UnsafeArchiveError("Word text boxes are nested too deeply to read.")
+        pieces = []
+        boxes = []
+        stack = [iter(paragraph)]
+        while stack:
+            for node in stack[-1]:
+                tag = node.tag
+                if tag == _W + "t":
+                    pieces.append(node.text or "")
+                elif tag in (_W + "tab", _W + "ptab"):
+                    pieces.append("\t")
+                elif tag == _W + "cr" or tag == _W + "br" and node.get(_W + "type", "textWrapping") == "textWrapping":
+                    pieces.append("\n")
+                elif tag == _W + "noBreakHyphen":
+                    pieces.append("-")
+                elif self.previous and tag not in (_W + "r", _W + "hyperlink"):
+                    continue
+                elif tag in _NOTE_MARKS:
+                    kind = _NOTE_MARKS[tag]
+                    key = node.get(_W + "id")
+                    if not key or key not in self.notes.get(kind, {}):
+                        continue
+                    numbers = self.numbers[kind]
+                    number = numbers.setdefault(key, len(numbers) + 1)
+                    pieces.append(f"[{kind} {number}]")  # A number alone would look like a citation in an answer.
+                elif tag in (_W + "del", _W + "moveFrom", _W + "pPr", _W + "rPr"):
+                    continue
+                elif tag == _W + "txbxContent":
+                    boxes.append(node)
+                elif len(node):
+                    # A drawing can have both a current and a compatibility copy.
+                    stack.append(iter(node[0] if str(tag).endswith("}AlternateContent") else node))
+                    break
+            else:
+                stack.pop()
+        # A text box can stand in the middle of a sentence. Its text follows the paragraph.
+        texts = ["".join(pieces), *(self.blocks(box, depth + 1) for box in boxes)]
+        return "\n".join(text for text in texts if text)
+
+    def _rows(self, table: Any, depth: int) -> Iterator[str]:
+        if depth >= _MAX_NESTED_ROWS:
+            raise UnsafeArchiveError("Word tables are nested too deeply to read.")
+        previous: list[str] = []
+        for row in table if self.previous else _word_children(table):
+            if row.tag != _W + "tr" or row.find(_W + "trPr/" + _W + "del") is not None:
+                continue
+            cells: list[str] = []
+            for cell in row if self.previous else _word_children(row):
+                if cell.tag != _W + "tc":
+                    continue
+                span = cell.find(_W + "tcPr/" + _W + "gridSpan")
+                value = span.get(_W + "val", "") if span is not None else ""
+                width = int(value) if value.isdecimal() and len(value) <= 5 else 1
+                if not 1 <= width <= 32_767:
+                    width = 1
+                merge = cell.find(_W + "tcPr/" + _W + "vMerge")
+                if merge is not None and merge.get(_W + "val", "continue") == "continue" and len(cells) < len(previous):
+                    text = previous[len(cells)]
+                    self._count(len(text))
+                else:
+                    text = self.blocks(cell, depth + 1).strip()
+                if len(text) > MAX_CELL_CHARS:
+                    raise UnsafeArchiveError("Word table cell has too much text to read.")
+                self._count((width - 1) * len(text) + 3 * (width if cells else width - 1))
+                cells.extend([text] * width)
+            previous = cells
+            if (line := " | ".join(cells)).strip(" |"):
+                yield line
+
+    def blocks(self, parent: Any, depth: int = 0) -> str:
         lines: list[str] = []
-        buffer: list[str] = []
-        for elem in root.iter():
-            if elem.tag == f"{namespace}t" and elem.text:
-                buffer.append(elem.text)
-            elif elem.tag == f"{namespace}p" and buffer:
-                lines.append("".join(buffer).strip())
-                buffer = []
-        if buffer:
-            lines.append("".join(buffer).strip())
-        return "\n".join([line for line in lines if line])
-    except Exception as exc:
-        print(f"Error parsing DOCX fallback: {exc}")
-        return ""
+        for child in parent if self.previous else _word_children(parent):
+            if child.tag == _W + "p":
+                text = self._paragraph(child, depth)
+                if text.strip() or self.previous and depth:
+                    self._count(len(text) + bool(lines))
+                    lines.append(text)
+            elif child.tag == _W + "tbl" and not (self.previous and depth):
+                for row in self._rows(child, depth):
+                    self._count(bool(lines))
+                    lines.append(row)
+        return "\n".join(lines)
+
+
+def extract_docx_text(content: bytes, docx_mod: Any, also_screen: list[str] | None = None) -> str:
+    """Read the same Word parts in both the native reader and the XML fallback."""
+    main = validate_docx_archive(content)
+    parse = docx_mod.oxml.parse_xml if docx_mod else ET.fromstring
+    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+        lookup = _zip_lookup(zf)
+        rels = _parse_ooxml_rels(zf, lookup, main)
+        margins_by_id = {key: path for key, kind, path in rels if kind.endswith(("/header", "/footer"))}
+        note_paths = {kind.rsplit("/", 1)[-1]: path for _, kind, path in rels if kind.endswith(("/footnotes", "/endnotes"))}
+        reader = _WordText()
+        lines: list[str] = []
+
+        def append(text: str, label: str = "") -> None:
+            if text:
+                reader._count(len(label) + bool(lines))
+                lines.append(label + text)
+
+        def optional_part(path: str, seen: set[str]) -> Any:
+            if not path or ".." in path.split("/"):
+                return None
+            info = _tree_info(lookup, path)
+            if info is None or info.filename in seen:
+                return None
+            seen.add(info.filename)
+            try:
+                return parse(zf.read(info))
+            except (SyntaxError, ValueError, LookupError):
+                return None
+
+        def margins(kind: str) -> None:
+            seen: set[str] = set()
+            texts: set[str] = set()
+            for ref in body.iterfind(".//" + _W + "sectPr/" + _W + kind + "Reference"):
+                root = optional_part(margins_by_id.get(ref.get(_REL_ID, ""), ""), seen)
+                if root is None:
+                    continue
+                raw = reader.blocks(root)
+                parts = (line.strip(" |\t") for line in raw.splitlines())
+                text = "\n".join(line for line in parts if line and not _PAGE_NUMBER.fullmatch(line))
+                if text and (key := _clean_inline(text)) not in texts:
+                    texts.add(key)
+                    append(text, f"{kind.title()}: ")
+
+        try:
+            body = parse(zf.read(main)).find(_W + "body")
+            if body is None:
+                return ""
+            for kind in reader.numbers:
+                if next(body.iter(_W + kind + "Reference"), None) is None:
+                    continue
+                root = optional_part(note_paths.get(kind + "s", f"word/{kind}s.xml"), set())
+                if root is not None:
+                    reader.notes[kind] = {node.get(_W + "id"): node for node in root.iterfind(_W + kind)
+                                          if node.get(_W + "type", "normal") == "normal"}
+            margins("header")
+            append(reader.blocks(body))
+            for kind, numbers in reader.numbers.items():
+                for key, number in list(numbers.items()):
+                    append(reader.blocks(reader.notes[kind][key]).strip(), f"{kind.title()} {number}: ")
+            margins("footer")
+            text = re.sub(r"\n(?:[^\S\n]*\n)+", "\n", "\n".join(lines))
+            if also_screen is not None and docx_mod:
+                previous = _WordText(previous=True).blocks(body)
+                if previous and previous != text:
+                    also_screen.append(previous)
+            return text
+        except UnsafeArchiveError:
+            raise
+        except (SyntaxError, ValueError, KeyError) as exc:
+            raise UnsafeArchiveError("Word file is malformed or unreadable.") from exc
 
 
 def extract_xlsx_text(content: bytes, places: list[tuple[int | str, str]] | None = None) -> tuple[str, list[str]]:
@@ -664,7 +814,98 @@ def _read_xlsx(zf: zipfile.ZipFile, places: list[tuple[int | str, str]] | None =
 # ---------------------------------------------------------------------------
 
 
-def extract_pptx_text(content: bytes, places: list[tuple[int | str, str]] | None = None) -> tuple[str, list[str]]:
+class _SlideBox(NamedTuple):
+    top: int
+    left: int
+    right: int
+    bottom: int
+    start: int
+    end: int
+
+
+def _slide_order(boxes: list[_SlideBox]) -> list[_SlideBox]:
+    """Order siblings in their own coordinate system. A group moves as one box on its parent slide."""
+    near = 91_440  # A tenth of an inch in PowerPoint units.
+    rows: list[list[_SlideBox]] = []
+    for box in sorted(boxes):
+        if not rows or box.top > rows[-1][0].top + near:
+            rows.append([])
+        rows[-1].append(box)
+    for row in rows:
+        row.sort(key=lambda box: box.left)
+        if any(a.right > b.left + near for a, b in zip(row, row[1:], strict=False)):
+            return boxes  # Overlapping labels, for example on a drawing.
+
+    # Two stacks with a clear gutter and aligned left edges.
+    if len(boxes) >= 4:
+        across = sorted(boxes, key=lambda box: box.left)
+        left = [box for box in across if box.left <= across[0].left + near]
+        right = across[len(left):]
+        if (len(left) >= 2 and len(right) >= 2 and right[-1].left <= right[0].left + near
+                and max(box.right for box in left) + near < right[0].left
+                and abs(min(box.top for box in left) - min(box.top for box in right)) <= near):
+            return sorted(left) + sorted(right)
+
+    # Leave scattered labels and staggered columns in the order the author chose.
+    if len(rows) >= 3 and all(len(row) == 1 for row in rows):
+        if any(a[0].right < b[0].left or b[0].right < a[0].left for a, b in zip(rows, rows[1:], strict=False)):
+            return boxes
+    paired = [row for row in rows if len(row) == 2]
+    if any(abs(a.left - b.left) > near for row in paired[1:] for a, b in zip(paired[0], row, strict=True)):
+        return boxes
+    if any(max(box.bottom for box in a) > b[0].top + near for a, b in zip(rows, rows[1:], strict=False)):
+        return boxes
+    return [box for row in rows for box in row]
+
+
+def _cover_heading(spans: list[tuple[Any, int, int]]) -> bool:
+    """Some covers put the title in a regular text box below the event name."""
+    def size(shape: Any) -> int:
+        if not shape.has_text_frame:
+            return 0
+        return max((int(node.get("sz")) for node in shape._element.iter("{http://schemas.openxmlformats.org/drawingml/2006/main}rPr")
+                    if re.fullmatch(r"[0-9]{1,6}", node.get("sz", ""))), default=0)
+
+    others = max(size(shape) for shape, _, _ in spans[1:])
+    return others > 0 and size(spans[0][0]) >= 1.5 * others
+
+
+def _order_slide_lines(
+    lines: list[str], spans: list[tuple[Any, int, int]], layouts: dict[tuple[Any, int], Any], *, cover: bool,
+) -> None:
+    if len(spans) < 2:
+        return
+    if cover and _cover_heading(spans):
+        spans = spans[1:]
+    boxes = []
+    for shape, start, end in spans:
+        try:
+            position = shape._element.xfrm
+            if position is None:
+                # Each of the four coordinates would otherwise look up the same layout and master again.
+                key = (shape.part.slide_layout.part, shape._element.ph_idx)
+                if key not in layouts:
+                    base = shape._base_placeholder
+                    if base is not None and base._element.xfrm is None:
+                        base = base._base_placeholder
+                    layouts[key] = base._element.xfrm if base is not None else None
+                position = layouts[key]
+            if position is None or position.rot:
+                return
+            x, y, w, h = position.x, position.y, position.cx, position.cy
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return
+        if None in (x, y, w, h) or w <= 0 or h <= 0:
+            return
+        boxes.append(_SlideBox(y, x, x + w, y + h, start, end))
+    ordered = _slide_order(boxes)
+    if ordered != boxes:
+        lines[boxes[0].start:] = [line for box in ordered for line in lines[box.start:box.end]]
+
+
+def extract_pptx_text(
+    content: bytes, places: list[tuple[int | str, str]] | None = None, also_screen: list[str] | None = None,
+) -> tuple[str, list[str]]:
     """Extract slide titles, text boxes, group shapes, tables, SmartArt, and speaker notes from PPTX.
 
     ``places`` gets the number and the text of each slide.
@@ -672,7 +913,29 @@ def extract_pptx_text(content: bytes, places: list[tuple[int | str, str]] | None
     validate_pptx_archive(content)
     from pptx import Presentation
     from pptx.enum.shapes import MSO_SHAPE_TYPE
+    from pptx.oxml.ns import qn
+    from pptx.shapes.autoshape import Shape
+    from pptx.shapes.placeholder import SlidePlaceholder
     from pptx.table import _Cell
+
+    shape_tag, nv, ph = qn("p:sp"), qn("p:nvPr"), qn("p:ph")
+
+    def _slide_shapes(slide: Any) -> tuple[Any, list[Any]]:
+        # Find the title and the other placeholders together. Asking for each one separately
+        # repeats the same XPath queries for every box.
+        title = None
+        shapes = []
+        for element in slide.shapes._spTree.iter_shape_elms():
+            placeholder = element[0].find(nv + "/" + ph) if len(element) else None
+            if element.tag == shape_tag:
+                shape = (SlidePlaceholder if placeholder is not None else Shape)(element, slide.shapes)
+            else:
+                shape = slide.shapes._shape_factory(element)
+            if title is None and placeholder is not None and placeholder.idx == 0:
+                title = shape
+            else:
+                shapes.append(shape)
+        return title, shapes
 
     def _frame_lines(tf: Any) -> list[str]:
         return [line for p in tf.paragraphs if (line := _clean_inline(p.text or ""))]
@@ -715,6 +978,8 @@ def extract_pptx_text(content: bytes, places: list[tuple[int | str, str]] | None
             budget = TextBudget()
             read_parts: set[str] = set()
 
+            file_order: list[str] = []
+            layouts: dict[tuple[Any, int], Any] = {}
             for slide_idx, slide in enumerate(prs.slides, start=1):
                 if budget.exhausted:
                     break
@@ -739,8 +1004,7 @@ def extract_pptx_text(content: bytes, places: list[tuple[int | str, str]] | None
                     elif rt.endswith(("/chart", "/chartex")):
                         rel_chart_count += 1
 
-                title_shape = slide.shapes.title
-                title_el = title_shape._element if title_shape is not None else None
+                title_shape, shapes = _slide_shapes(slide)
                 title = " ".join(_frame_lines(title_shape.text_frame)) if (title_shape is not None and title_shape.has_text_frame) else ""
 
                 slide_header = budget.take(f"Slide {slide_idx}: {title}" if title else f"Slide {slide_idx}", sep_len=2 if sections else 0)
@@ -748,6 +1012,7 @@ def extract_pptx_text(content: bytes, places: list[tuple[int | str, str]] | None
                     break
 
                 slide_lines = [slide_header]
+                original = [slide_header]
                 body_lines: list[str] = []
                 has_picture = False
                 shape_chart_count = 0
@@ -755,24 +1020,25 @@ def extract_pptx_text(content: bytes, places: list[tuple[int | str, str]] | None
                 def _add_body(line: str) -> None:
                     if line and not budget.exhausted and (taken := budget.take(line, sep_len=1)):
                         body_lines.append(taken)
+                        if also_screen is not None:
+                            original.append(taken)
 
                 group_capped = False
-                stack = [iter(slide.shapes)]
+                stack = [(iter(shapes), [], None, 0)]
                 while stack and not budget.exhausted:
-                    for shape in stack[-1]:
+                    children, spans, group, first = stack[-1]
+                    for shape in children:
                         if budget.exhausted:
                             break
-                        if title_el is not None and shape._element is title_el:
-                            continue
                         try:
-                            st = shape.shape_type
+                            st = None if shape.has_text_frame else shape.shape_type
                         except NotImplementedError:
                             st = None  # A shape without a stated form can still hold text.
                         if st == MSO_SHAPE_TYPE.GROUP:
                             if len(stack) > MAX_PPTX_GROUP_DEPTH:
                                 group_capped = True
                                 continue
-                            stack.append(iter(shape.shapes))
+                            stack.append((iter(shape.shapes), [], shape, len(body_lines)))
                             break
                         if getattr(shape, "has_chart", False):
                             shape_chart_count += 1
@@ -785,6 +1051,7 @@ def extract_pptx_text(content: bytes, places: list[tuple[int | str, str]] | None
                                 has_picture = True
                             except (AttributeError, ValueError):
                                 pass
+                        start = len(body_lines)
                         if shape.has_table:
                             table = shape.table
                             # table.rows finds all rows again for each row that is asked for.
@@ -798,8 +1065,13 @@ def extract_pptx_text(content: bytes, places: list[tuple[int | str, str]] | None
                         elif shape.has_text_frame:
                             for line in _frame_lines(shape.text_frame):
                                 _add_body(line)
+                        if len(body_lines) > start:
+                            spans.append((shape, start, len(body_lines)))
                     else:
                         stack.pop()
+                        _order_slide_lines(body_lines, spans, layouts, cover=not stack and slide_idx == 1 and title_shape is None)
+                        if stack and len(body_lines) > first:
+                            stack[-1][1].append((group, first, len(body_lines)))
                 if newer_shapes := _has_text_in_newer_shapes(slide._element):
                     notes.append(f"Slide {slide_idx} has shapes in a newer format that were not read")
                 if group_capped:
@@ -840,11 +1112,16 @@ def extract_pptx_text(content: bytes, places: list[tuple[int | str, str]] | None
                     elif chart_count == 0 and comment_rels == 0 and not newer_shapes:
                         notes.append(f"Slide {slide_idx} is empty")
 
+                if also_screen is not None:
+                    original.extend(slide_lines[1 + len(body_lines):])
+                    file_order.append("\n".join(original))
                 sections.append("\n".join(slide_lines))
                 if places is not None:
                     places.append((slide_idx, sections[-1]))
 
             budget.add_notes(notes)
+            if also_screen is not None and file_order != sections:
+                also_screen.append("\n\n".join(file_order))
             return "\n\n".join(sections), _finalize_notes(notes)
         except UnsafeArchiveError:
             raise
@@ -1701,5 +1978,5 @@ __all__ = [
     "MAX_EML_PARTS", "MAX_HTML_BYTES", "MAX_NOTE_CHARS", "MAX_NOTE_NAME_CHARS",
     "MAX_PPTX_SLIDES", "MAX_READ_NOTES", "MAX_XLSX_COLS_PER_ROW", "MAX_XLSX_ROWS_PER_SHEET",
     "MAX_XLSX_TOTAL_CELLS", "TextBudget", "extract_eml_text", "extract_html_text",
-    "extract_pptx_text", "extract_xlsx_text",
+    "extract_docx_text", "extract_pptx_text", "extract_xlsx_text",
 ]

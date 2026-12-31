@@ -111,7 +111,7 @@ def _built(shelf: Shelf, args: dict[str, Any], say: Callable[[str], None]) -> tu
     from ..shelves.build import Builder
 
     with Builder(shelf, readers=args["processes"] or 0, as_you_go=args["as_you_go"], scans=_scans(args), say=say) as builder:
-        counts = builder.update()
+        counts = builder.update(reread_office=args.get("reread_office", False))
     seen = shelf.snapshot()
     chosen = args["scans"] == "auto" and seen.scans == scanning.QUICK
     hint = {"hint": f"Darkline is not installed, so Tesseract read the scans. It misreads more words and numbers. {_GET_DARKLINE}"} if chosen else {}

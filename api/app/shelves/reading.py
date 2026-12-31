@@ -111,6 +111,7 @@ class _Pages(NamedTuple):
     total: int = 0
     engine: str = ""
     left_out: list[str] = []  # What was not read, one sentence each.
+    also_screen: list[str] = []  # Other reading orders, never stored.
 
 
 # These notes of the readers say nothing about text that is missing.
@@ -298,22 +299,18 @@ def _open(path: Path, kind: str, content: bytes | None, first: bool) -> _Pages:
     parts: list[tuple[int | str, str]] = []
     kind = {"doc": "docx", "ppt": "pptx", "xls": "xlsx"}.get(kind, kind)
     title = _office_title(content, kind)
+    also_screen: list[str] = []
     if kind == "docx":
         import docx
 
-        from ..core.archive_safety import validate_docx_archive
-
-        validate_docx_archive(content)
-        text = extract_docx_text(content, docx)
-        if not text.strip():
-            _check_word_file(content)
-        return _Pages("", [(1, text)], title, engine="python-docx")
+        text = extract_docx_text(content, docx, also_screen)
+        return _Pages("", [(1, text)], title, engine="python-docx", also_screen=also_screen)
     if kind == "xlsx":
         notes = extract_xlsx_text(content, parts)[1]
         return _Pages("sheet", parts, title, engine="openpyxl", left_out=_missing(notes))
     if kind == "pptx":
-        notes = extract_pptx_text(content, parts)[1]
-        return _Pages("slide", parts, title, engine="python-pptx", left_out=_missing(notes))
+        notes = extract_pptx_text(content, parts, also_screen)[1]
+        return _Pages("slide", parts, title, engine="python-pptx", left_out=_missing(notes), also_screen=also_screen)
     if kind == "eml":
         text, notes = extract_eml_text(content)
         return _Pages("", [(1, text)], engine="email", left_out=_missing(notes))
@@ -328,15 +325,6 @@ def _open(path: Path, kind: str, content: bytes | None, first: bool) -> _Pages:
 
         text = strip_markdown(text)
     return _Pages("", [(1, text)], engine="text")
-
-
-def _check_word_file(content: bytes) -> None:
-    """The reader gives no text for a damaged file either. This gives an error."""
-    import zipfile
-    from xml.etree import ElementTree
-
-    with zipfile.ZipFile(io.BytesIO(content)) as archive:
-        ElementTree.fromstring(archive.read("word/document.xml"))
 
 
 # Pages to what is kept
@@ -409,7 +397,8 @@ def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False,
     beside = _Shown(text, name, title, spans, pages).beside()
     checked, phrases, flagged = _screened(text, name, beside, markdown)
     held_pages = {number for number, one in (pictures or {}).items() if one.held}
-    flagged = flagged or bool(held_pages)
+    held_order = any(_screened(order, name, (), False)[2] for order in pages.also_screen)
+    flagged = flagged or bool(held_pages) or held_order
     shown = _masked(text, name, title, spans, pages) if redact else _Shown(text, name, title, spans, pages)
     if flagged and (released or look):
         _allow_more_time(_CHECKS * len(text))
@@ -417,6 +406,8 @@ def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False,
         whole, (_, at, *_) = parts.whole()
         with collected() as words_found:
             findings.check_all(parts, markdown)
+            for order in pages.also_screen:
+                findings.check_all(parts._replace(text=order), False)
         found = about["found"] = findings.places(whole, words_found, [
             (at + start + (pages.seen[page][0] if page in pages.seen else 0), at + end) for page, start, end in spans if page in held_pages])
         found["unknown"] += len(held_pages - {page for page, *_ in spans})

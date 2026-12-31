@@ -30,7 +30,6 @@ from typing import Any
 
 from ..schemas.config import AppConfig, OCRPolicy, ProviderConfig, RetrievalDefaults
 from .added_lines import STORED_AS_READ
-from .archive_safety import validate_docx_archive
 from .audit import AuditAction, AuditEntry, get_audit_log
 from ..model_store import EXTRA_COMMAND
 from .chunking import get_chunker
@@ -135,6 +134,7 @@ SEARCHABLE = "searchable"  # The processing status between "processing" and "rea
 _READING_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autorag-reading")
 _BINARY_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _OFFICE_WEB_EXTRACTION_METHODS = frozenset({
+    "docx_native",
     "xlsx_native",
     "pptx_native",
     "eml_native",
@@ -302,6 +302,7 @@ class IngestPipeline:
         _file_sha256: str = "",
         _places: Places | None = None,
         _page_labels: dict[int, str] | None = None,
+        _also_screen: list[str] | None = None,
     ) -> IngestResult:
         """Ingest text with content hash tracking for change detection.
 
@@ -316,6 +317,10 @@ class IngestPipeline:
 
         markdown_upload = is_markdown_upload(meta)
         screening = screen_submitted_text(text, title, markdown_upload)
+        for order in _also_screen or ():
+            other = screen_submitted_text(order, title, False)
+            screening = screening._replace(guard_runs=screening.guard_runs + other.guard_runs,
+                                           scan=combine_scans(screening.scan, other.scan))
         sanitized_text, guard_runs = text_to_store(text, screening.text), screening.guard_runs
         all_attempts = [attempt for run in guard_runs for attempt in run]
         if all_attempts:
@@ -516,7 +521,8 @@ class IngestPipeline:
             read_meta = {**meta, "filename": "upload.txt"}
         pdf_pages: list[PdfPage] = []
         parts: list[tuple[int | str, str]] = []  # The text of each slide or sheet.
-        text, extraction_metadata = self._extract_text_with_metadata(content, read_meta, pdf_pages, parts)
+        also_screen: list[str] = []
+        text, extraction_metadata = self._extract_text_with_metadata(content, read_meta, pdf_pages, parts, also_screen)
         places = (Places("page", spans_in_order(text, [(page.number, page.text) for page in pdf_pages])) if pdf_pages
                   else Places("sheet" if ext == ".xlsx" else "slide", spans_in_order(text, parts)) if parts else None)
         page_texts = [(page.number, page.as_read or page.text) for page in pdf_pages if (page.as_read or page.text).strip()]
@@ -711,6 +717,7 @@ class IngestPipeline:
             _server_read_notes=server_read_notes,
             _file_sha256=file_sha256,
             _places=places,
+            _also_screen=also_screen,
             _page_labels={page.number: page.label for page in pdf_pages if page.label},
         )
 
@@ -1021,7 +1028,7 @@ class IngestPipeline:
             try:
                 with zipfile.ZipFile(io.BytesIO(content)) as archive:
                     names = {name.replace("\\", "/") for name in archive.namelist()}
-                    if "word/document.xml" in names:
+                    if "word/document.xml" in names or ("_rels/.rels" in names and any(re.fullmatch(r"word/document[0-9]+\.xml", name) for name in names)):
                         return ".docx"
                     if "xl/workbook.xml" in names:
                         return ".xlsx"
@@ -1044,6 +1051,7 @@ class IngestPipeline:
         metadata: dict[str, str] | None = None,
         pdf_pages: list[PdfPage] | None = None,
         parts: list[tuple[int | str, str]] | None = None,
+        also_screen: list[str] | None = None,
     ) -> tuple[str, dict[str, str]]:
         """The text and how it was read. The pages of a PDF are added to `pdf_pages`, slides and sheets to `parts`."""
         if self._policy_registry is not None:
@@ -1060,8 +1068,7 @@ class IngestPipeline:
         if ext == ".pdf":
             return self._extract_pdf_with_routing(content, metadata, pdf_pages)
         if ext == ".docx":
-            validate_docx_archive(content)
-            text = self._extract_docx_text(content)
+            text = self._extract_docx_text(content, also_screen)
             if text.strip():
                 return text, self._build_extraction_metadata(
                     extraction_method="docx_native",
@@ -1079,7 +1086,7 @@ class IngestPipeline:
                 read_notes=notes,
             )
         if ext == ".pptx":
-            text, notes = extract_pptx_text(content, parts)
+            text, notes = extract_pptx_text(content, parts, also_screen)
             return text, self._build_extraction_metadata(
                 extraction_method="pptx_native",
                 extraction_engine="python_pptx",
@@ -1392,8 +1399,8 @@ class IngestPipeline:
         except Exception:
             return ""
 
-    def _extract_docx_text(self, content: bytes) -> str:
-        return extract_docx_text(content, _get_docx())
+    def _extract_docx_text(self, content: bytes, also_screen: list[str] | None = None) -> str:
+        return extract_docx_text(content, _get_docx(), also_screen)
 
     def _chunker(self) -> tuple[int, Any]:
         """The passage length, and what cuts prose into passages, as set in Settings."""

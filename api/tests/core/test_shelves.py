@@ -1437,3 +1437,29 @@ def test_an_index_that_is_searched_in_groups_gives_the_same(shelf, tmp_path, mon
         found = search._hits(index, lambda one: search._scored(one, weights), 30)
         first = index.searcher.search(search._scored(index, weights), 30, count=False).hits
         assert [(score, at.segment_ord, at.doc) for score, at in found] == [(score, at.segment_ord, at.doc) for score, at in first]
+
+
+def test_update_can_read_unchanged_office_files_again(tmp_path, folder, capsysbinary, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("JR_DATA_DIR", str(tmp_path / "data"))
+    assert main(["shelf", "build", str(folder), "--name", "contracts", "--processes", "1"]) == FOUND
+    capsysbinary.readouterr()
+    update = ["shelf", "update", "contracts", "--processes", "1"]
+    assert main(update) == FOUND
+    assert json.loads(capsysbinary.readouterr().out)["counts"]["unchanged"] == 5
+    assert main([*update, "--reread-office"]) == FOUND
+    output = capsysbinary.readouterr()
+    assert b"Reading 2 Word and PowerPoint files again" in output.err
+    assert json.loads(output.out)["counts"]["unchanged"] == 3
+    assert main(update) == FOUND
+    assert json.loads(capsysbinary.readouterr().out)["counts"]["unchanged"] == 5
+
+
+def test_word_footer_is_masked_on_the_shelf(tmp_path):
+    word = Word()
+    word.add_paragraph("Hours")
+    word.sections[0].footer.paragraphs[0].text = "Contact the office at desk@example.org"
+    path = (tmp_path / "hours.docx").resolve()
+    word.save(path)
+    result = reading.read(path, path.name, "docx", redact=True)
+    assert result.about["redacted"]
+    assert b"Contact the office" in result.text and b"desk@example.org" not in result.text

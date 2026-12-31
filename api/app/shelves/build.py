@@ -400,7 +400,7 @@ class Builder:
 
     # Which files
 
-    def update(self) -> dict[str, int]:
+    def update(self, *, reread_office: bool = False) -> dict[str, int]:
         """Read what is new or changed, and drop what was deleted."""
         self._count_vectors()
         self._mask_again()
@@ -425,6 +425,7 @@ class Builder:
         by_id = {}
         removed = self._current["removed"]
         again_for_pictures = self._with_little_text()
+        office_files = 0
         for one in found:
             one_id = self.shelf.id_of(one.path)
             by_id[one_id] = one
@@ -441,6 +442,9 @@ class Builder:
             if not same:
                 counts["changed"] += 1
                 self._changed.add(number)
+            elif reread_office and type_of(one.path) in {"docx", "pptx", "doc", "ppt"}:
+                office_files += 1
+                counts["reread"] += 1
             elif state in (WAITING, PART) or again or mark != self._release_of(one_id) and (mark or state == WITHHELD):
                 counts["new"] += 1
             else:
@@ -448,6 +452,9 @@ class Builder:
                 if number not in again_for_pictures:
                     continue
             jobs.append(self._job(one, one_id, number, first=self._as_you_go and state == WAITING))
+        if reread_office:
+            self._say(f"Reading {office_files} Word and PowerPoint files again." if office_files != 1
+                      else "Reading 1 Word or PowerPoint file again.")
         out_of_reach = {self._folder(folder)[-1] for folder in closed}
         for number, *_ in known.values():
             if out_of_reach and out_of_reach & set(self._seen.file(number)["above"]):

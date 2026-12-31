@@ -67,7 +67,9 @@ def _parser(for_people: dict[str, Command]) -> argparse.ArgumentParser:
                     f"{names}\n  schema  Everything above and below as JSON, to learn the tool in one read.\n"
                     "  mcp     The same commands as an MCP server on stdin and stdout.\n"
                     "  shelf   Make and update shelves: for large collections, one for each group of readers.",
-        epilog=f"Example:\n  {COMMANDS['search'].example}\n\nExit codes:\n{codes}\n\n"
+        epilog="For Word and PowerPoint files already in your library, remove the library copy in the console "
+               "and add the original again to update the reading order.\n\n"
+               f"Example:\n  {COMMANDS['search'].example}\n\nExit codes:\n{codes}\n\n"
                "JSON is written when the output does not go to a terminal. Messages go to stderr.",
         usage="jr-autorag [--data-dir FOLDER] [--json | --text] COMMAND ...")
     _add_shared(parser, top=True)
