@@ -92,6 +92,62 @@ def test_overlong_input_fails_before_encoding():
     assert backend.calls == []
 
 
+@pytest.mark.parametrize("device", ["mps:0", "cpu", "cuda:0"])
+def test_long_passages_limit_padding_on_apple_gpu(device):
+    profile = EMBEDDING_PROFILES[DEFAULT_EMBEDDING_MODEL]
+
+    class Model(RecordingModel):
+        def tokenizer(self, text, **kwargs):
+            assert text.startswith(profile.document_prompt)
+            return {"input_ids": range(len(text))}
+
+        def encode(self, texts, **kwargs):
+            vectors = super().encode(texts, **kwargs)
+            vectors[:, 0] = [int(text[0]) for text in texts]
+            return vectors
+
+    backend = Model(profile.dimensions)
+    backend.device = device
+    texts = ["1", "2" * 1024, "3", "4" * 900, "5", "6" * 950, "7"]
+    vectors = ProfiledEmbedder(backend, profile).encode(texts)
+    assert np.allclose(vectors[:, 0] / vectors[:, 1], np.arange(1, 8))
+    sizes = {text[0]: options["batch_size"] for rows, options in backend.calls for text in rows}
+    assert list(map(sizes.get, "1234567")) == ([4, 1, 4, 2, 4, 2, 4] if device == "mps:0" else [4] * 7)
+
+
+def test_single_long_passage_keeps_all_attention_keys_and_mask_rows():
+    torch = pytest.importorskip("torch")
+    attention = torch.nn.functional.scaled_dot_product_attention
+    widths = []
+
+    class Observe(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            if func is attention:
+                widths.append(args[0].size(-2))
+            return func(*args, **(kwargs or {}))
+
+    q = torch.ones(1, 1, 4097, 4)
+    k = torch.arange(28, dtype=torch.float32).reshape(1, 1, 7, 4)
+    mask = torch.arange(4097)[:, None] % 7 == torch.arange(7)
+    expected = attention(q, k, k, attn_mask=mask)
+
+    class Model(RecordingModel):
+        device = "mps"
+
+        def tokenizer(self, text, **kwargs):
+            return {"input_ids": range(q.size(-2))}
+
+        def encode(self, texts, **kwargs):
+            actual = attention(q, k, k, attn_mask=mask)
+            torch.testing.assert_close(actual, expected)
+            return super().encode(texts, **kwargs)
+
+    profile = EMBEDDING_PROFILES[DEFAULT_EMBEDDING_MODEL]
+    with Observe():
+        ProfiledEmbedder(Model(profile.dimensions), profile).encode("one passage")
+    assert sum(widths) == 4097 and max(widths) < 4097
+
+
 def test_model_change_cannot_keep_incompatible_index(tmp_path):
     from app.core.documents import DocumentStore
     from app.core.hybrid_retrieval import HybridConfig, HybridRetrievalEngine

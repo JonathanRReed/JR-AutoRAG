@@ -3,6 +3,7 @@
 Model cards and pinned configs were checked on 2026-10-21. These are practical
 presets, not a claim that leaderboard quality transfers to every user corpus.
 """
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -14,6 +15,10 @@ from .model_store import LIGHT_MODELS, load_embedder, shared_model
 
 DEFAULT_EMBEDDING_MODEL = "google/embeddinggemma-2"
 LEGACY_EMBEDDING_MODEL = "BAAI/bge-base-en-v1.5"
+# Four ordinary passages fit together. A longer one needs more space for attention.
+_APPLE_BATCH_TOKENS = 2048
+# Above this even a single row can allocate several GB for attention.
+_APPLE_SLICE_OVER = 4096
 
 
 @dataclass(frozen=True)
@@ -125,19 +130,41 @@ of caching NaNs, mixing dimensions, or silently truncating long source text.
         if not items:
             return np.empty((0, self.profile.dimensions), dtype=np.float32)
         tokenizer = getattr(self.model, "tokenizer", None)
+        batch_size = kwargs.pop("batch_size", 4)
+        groups: dict[tuple[int, bool], list[int]] = {}
         if callable(tokenizer):
             limit = min(self.profile.max_tokens, getattr(self.model, "max_seq_length", self.profile.max_tokens))
-            for text in items:
-                tokens = tokenizer(prompt + text, truncation=False, add_special_tokens=True)["input_ids"]
-                if len(tokens) > limit:
+            apple_gpu = str(getattr(self.model, "device", "")).startswith("mps")
+            for index, text in enumerate(items):
+                length = len(tokenizer(prompt + text, truncation=False, add_special_tokens=True)["input_ids"])
+                if length > limit:
                     raise ValueError(f"Input exceeds {limit} tokens; split the source or shorten the query")
+                if apple_gpu:
+                    rows = min(batch_size, max(1, _APPLE_BATCH_TOKENS // max(1, length)))
+                    groups.setdefault((rows, length > _APPLE_SLICE_OVER), []).append(index)
         kwargs.pop("prompt_name", None)
-        kwargs.pop("prompt", None)
-        kwargs.setdefault("batch_size", 4)
         kwargs.update(prompt=prompt, normalize_embeddings=True, convert_to_numpy=True)
-        vectors = np.asarray(self.model.encode(items, **kwargs), dtype=np.float32)
-        if vectors.shape != (len(items), self.profile.dimensions):
-            raise ValueError("Embedding dimension or batch size does not match the selected profile")
+
+        def encode_batch(texts, size, slice_attention):
+            context = nullcontext()
+            if slice_attention:
+                from .apple_attention import SlicedAttention
+
+                context = SlicedAttention()
+            with context:
+                raw = self.model.encode(texts, batch_size=size, **kwargs)
+            values = np.asarray(raw, dtype=np.float32)
+            if values.shape != (len(texts), self.profile.dimensions):
+                raise ValueError("Embedding dimension or batch size does not match the selected profile")
+            return values
+
+        if len(groups) <= 1:
+            vectors = encode_batch(items, *next(iter(groups), (batch_size, False)))
+        else:
+            # Keep short texts together even if one very long row has to run alone.
+            vectors = np.empty((len(items), self.profile.dimensions), dtype=np.float32)
+            for (size, sliced), indices in groups.items():
+                vectors[indices] = encode_batch([items[i] for i in indices], size, sliced)
         norms = np.linalg.norm(vectors, axis=1, keepdims=True)
         if not np.isfinite(vectors).all() or not np.isfinite(norms).all() or (norms <= 0).any():
             raise ValueError("Embedding model returned non-finite or zero vectors")
