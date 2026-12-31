@@ -186,6 +186,14 @@ def test_words_in_a_picture_are_screened_and_masked(shelf, reader):  # noqa: F81
     assert (held["exit_code"], held["error"]["code"]) == (NO_ACCESS, "document_withheld")
 
 
+def test_personal_data_in_a_picture_is_masked_as_a_whole(shelf, reader):  # noqa: F811
+    lines = "Please send to server@pier.example today.\nAsk anna.miller@pier.import (the office) first.\nThe crane stops."
+    (shelf.files / "a.pdf").write_bytes(scanned(lines))
+    shelf.add(shelf.files, scans="quick")
+    text = shelf.ask("read", place="a.pdf")["text"]
+    assert "The crane stops." in text and "\u2588" in text and not [part for part in ("anna", "miller", "pier") if part in text]
+
+
 def resized(data, *sizes):
     writer = PdfWriter(clone_from=PdfReader(io.BytesIO(data)))
     for page, (width, height) in zip(writer.pages, sizes, strict=True):

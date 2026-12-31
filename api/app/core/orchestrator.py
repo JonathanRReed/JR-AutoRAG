@@ -84,6 +84,7 @@ from .pii_detector import (
     PIIValueMemory,
     StreamingRedactor,
     clip_text,
+    masking_rules,
     pii_redaction_state,
     redact_payload,
     redact_text,
@@ -1675,6 +1676,7 @@ class Orchestrator:
             # could return a value whose context was trimmed away, so the two
             # states never share an entry.
             "pii_redaction_active": self.pii_redaction_state().active,
+            "masking_rules": masking_rules(),
             "provider": {
                 "name": provider.name if provider else "",
                 "base_url": str(provider.base_url) if provider else "",

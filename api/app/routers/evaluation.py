@@ -11,6 +11,7 @@ from ..core.auth import get_auth
 from ..core.documents import content_sha256
 from ..core.onboarding import get_sample_documents
 from ..core.prompt_guard import sanitize_at_ingest
+from ..core.source_screening import text_to_store
 from ..core.golden_eval import (
     EvalRunStore,
     GoldenSetEvaluator,
@@ -199,6 +200,7 @@ def _demo_reference(container: ServiceContainer) -> str | None:
     reference = next(item for item in get_sample_documents() if "client-readiness" in item["tags"])
     # Ingestion hashes the sanitized input before adding contextual headers.
     text, _ = sanitize_at_ingest(reference["content"], source=f"document:{reference['title']}", wrap_delimiters=False)
+    text = text_to_store(reference["content"], text)
     for doc in documents:
         if doc.title != reference["title"] or doc.metadata.get("content_hash") != content_sha256(text):
             continue

@@ -57,7 +57,8 @@ from .documents import LEGACY_AUTHORITY_METADATA_KEYS, TrustRecord, content_sha2
 from .markdown_text import is_markdown_upload, without_markup_characters
 from .places import PAGE_LABELS_KEY, PLACES_KEY
 from .legacy_filter import LEGACY_FILTER_NAME, LEGACY_FILTER_VERSION, LegacyFilterCheck, check_legacy_document
-from .prompt_guard import INJECTION_PATTERNS, InjectionAttempt, sanitize_at_ingest
+from .pii_detector import mask_texts
+from .prompt_guard import INJECTION_PATTERNS, InjectionAttempt, get_prompt_guard, replace_whole_values, sanitize_at_ingest
 
 if TYPE_CHECKING:
     from .documents import Document, DocumentStore
@@ -134,6 +135,7 @@ def effective_trust(document: Document | None, record: TrustRecord | None) -> Tr
     return TRUST_VERIFIED
 
 
+_BLOCKS_RE = re.compile("\u2588+")  # What ``mask_texts`` puts over personal data.
 _TABLE_ROW_RE = re.compile(r"^[^\n|]*\|[^\n]*", re.MULTILINE)  # With or without bars at its ends.
 _CELL_MARKS_RE = re.compile(r"\\?\||(?<=[|\s:]):?-{3,}:?(?=[|\s:])")
 
@@ -206,6 +208,22 @@ def screen_submitted_text(text: str, title: str, markdown_upload: bool) -> Scree
     # Scan the text as submitted, before phrase filtering, for text
     # addressed to the assistant.
     return Screening(sanitized, runs, scan_document_text(text, title, markdown_upload))
+
+
+def text_to_store(text: str, screened: str) -> str:
+    """``screened`` is the text without its phrases. A personal value that shares a letter with one, or is only known by one, goes as a whole.
+
+    So the app never stores a part of a value.
+    """
+    if screened == text or (masked := mask_texts(text)[0]) == text:
+        return screened
+    text, masked = get_prompt_guard().take_out(text, masked)
+    while True:
+        shown = mask_texts(text)[0]
+        lost = [one.span() for one in _BLOCKS_RE.finditer(masked) if one[0] != shown[slice(*one.span())]]
+        if not lost:
+            return text
+        text, masked = replace_whole_values(text, masked, lost)
 
 
 def screening_rules() -> str:

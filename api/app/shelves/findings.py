@@ -20,7 +20,7 @@ _BETWEEN = re.compile(r"[\W_]+")
 _ENDS = re.compile(r"[.!?](?=\s)|\n")
 _UNSEEN = re.compile("[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 _PARAGRAPH = re.compile(r"\n\s*\n")
-_TAKEN_OUT = "[FILTERED]"
+TAKEN_OUT = "[FILTERED]"
 
 # Why a release has ended.
 CHANGED, OTHER_TEXT, MORE, DAMAGED = "changed", "other_text", "more", "damaged"
@@ -61,7 +61,7 @@ class _Letters:
 
         Those inside of longer words only count with ``inside_words``, or when there are no others.
         """
-        parts = [part for one in wanted.split(_TAKEN_OUT) if (part := _BETWEEN.sub("", one))]
+        parts = [part for one in wanted.split(TAKEN_OUT) if (part := _BETWEEN.sub("", one))]
         if not parts:
             return [], False
         found: list[tuple[int, int]] = []
@@ -175,12 +175,12 @@ def check_all(parts: Parts, markdown: bool) -> bool:
     return any(held)
 
 
-def without_phrases(text: str, name: str, markdown: bool) -> tuple[str, int]:
+def without_phrases(text: str) -> tuple[str, int]:
     """The text without the phrases that are taken out of every file, and how many those were."""
-    from ..core.source_screening import screen_submitted_text
+    from ..core.prompt_guard import sanitize_at_ingest
 
-    found = screen_submitted_text(text, name, markdown)
-    return found.text, len(found.guard_runs[0])
+    text, found = sanitize_at_ingest(text, wrap_delimiters=False)
+    return text, len(found)
 
 
 def something_left(parts: Parts, places: list[list[int]], markdown: bool, redact: bool) -> bool:
@@ -219,11 +219,11 @@ def something_left(parts: Parts, places: list[list[int]], markdown: bool, redact
         return True
     if not redact:
         return False
-    # In the order in which a released file gets its masks. All of it is masked first, because a value is masked in every place when it's found
+    # In the order in which a file gets its masks. All of it is masked first, because a value is masked in every place when it's found
     # in one, and that one can be in a sentence that was shown. Each mask is as long as what it hides, so the places are the same.
     text, name, *beside = mask_texts(parts.text, parts.name, *parts.beside)
     rest = rest_of(name, text, beside)
-    text, name, *beside = mask_texts(without_phrases(rest.text, rest.name, markdown)[0], rest.name, *rest.beside)
+    text, name, *beside = mask_texts(without_phrases(rest.text)[0], rest.name, *rest.beside)
     return check_all(rest, markdown) or check_all(Parts(name, text, beside), markdown)
 
 

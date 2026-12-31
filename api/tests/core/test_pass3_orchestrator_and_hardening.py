@@ -873,6 +873,20 @@ class TestProvidersAndDocumentRouterHardening:
         documents_router._rebuild_index_after_delete(container)
         assert events == ["lock_enter", "build", "lock_exit"]
 
+    def test_document_span_masks_the_same_wherever_it_begins(self, tmp_path):
+        container = ServiceContainer(base_path=tmp_path)
+        text = "Boats leave at noon. Write to alice.miller@[FILTERED].example or 555-[FILTERED]-4567 about them. The crane stops."
+        container.document_store.upsert(Document(id="boats", title="Boats", text=text, metadata={}))
+        mini_app = FastAPI()
+        mini_app.include_router(documents_router.router)
+        mini_app.dependency_overrides[get_container] = lambda: container
+        client = TestClient(mini_app)
+        for start in range(20, len(text) - 20):
+            said = client.get("/documents/boats/span", params={"start_char": start, "end_char": start + 9, "context_chars": 12}).json()
+            shown = said["before"] + said["text"] + said["after"]
+            for part in ("ali", "ice", "mil", "ler", "exam", "ple", "555", "456", "567"):
+                assert part not in shown, (start, shown)
+
     def test_document_span_runs_full_text_pii_detect_once(self, tmp_path, monkeypatch):
         container = ServiceContainer(base_path=tmp_path)
         doc_text = (

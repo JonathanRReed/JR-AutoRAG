@@ -408,12 +408,9 @@ def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False,
     title = " ".join(pages.title.split())[:500]
     beside = _Shown(text, name, title, spans, pages).beside()
     checked, phrases, flagged = _screened(text, name, beside, markdown)
-    phrases += sum(one.phrases for _, one in pages.seen.values())
     held_pages = {number for number, one in (pictures or {}).items() if one.held}
     flagged = flagged or bool(held_pages)
-    raw, masked = text, None
-    if redact and (flagged or released):
-        masked = _masked(text, name, title, spans, pages)
+    shown = _masked(text, name, title, spans, pages) if redact else _Shown(text, name, title, spans, pages)
     if flagged and (released or look):
         _allow_more_time(_CHECKS * len(text))
         parts = findings.Parts(name, text, [*filter(None, beside)])
@@ -425,20 +422,18 @@ def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False,
         found["unknown"] += len(held_pages - {page for page, *_ in spans})
         found["left"] = findings.can_be_released(found) and findings.something_left(parts, found["places"], markdown, redact)
         if look:
-            if masked:  # The very masks that answers have. Each is as long as what it hides, so the places are the same.
-                whole = findings.Parts(masked.name, masked.text, [*filter(None, masked.beside())]).whole()[0]
-            about["blocks"] = findings.blocks(whole, found["places"])
-    if masked:  # What was a mask in front of the person stays one.
-        text, name, title, spans, pages = masked
-        checked, taken = findings.without_phrases(text, name, markdown)
-        phrases = taken + sum(one.phrases for _, one in pages.seen.values())
-    about["redacted"] = text != raw
-    if checked != text:  # Every place behind a phrase that was taken out has moved.
-        text, spans = checked, []
-    if redact:
-        before = text
-        text, name, title, spans, pages = _masked(text, name, title, spans, pages)
-        about["redacted"] |= text != before
+            # With the very masks that answers have. Each is as long as what it hides, so the places are the same.
+            about["blocks"] = findings.blocks(findings.Parts(shown.name, shown.text, [*filter(None, shown.beside())]).whole()[0], found["places"])
+    about["redacted"] = shown.text != text
+    if about["redacted"]:
+        checked, phrases = findings.without_phrases(shown.text)
+    if checked != shown.text:  # Every place behind a phrase that was taken out has moved.
+        shown = shown._replace(text=checked, spans=[])
+        if redact:
+            shown = _masked(*shown)
+            about["redacted"] |= shown.text != checked
+    text, name, title, spans, pages = shown
+    phrases += sum(one.phrases for _, one in pages.seen.values())
     about |= {"name": name, "title": title, "left_out": pages.left_out}
     complete = not first or kind != "pdf" or pages.total <= FIRST_PAGES
     if complete and not about["sha256"]:
@@ -650,15 +645,25 @@ def _read_picture(job: dict[str, Any]) -> bytes:
     except Exception as error:
         return json.dumps(Seen(reason=why(error))).encode()
     if seen.text:
-        text, phrases, held = _screened(seen.text, job["name"], (), False)
-        if not held and (meant := as_meant(text)) != text:  # An order can be misread as well.
-            checked, more, held = _screened(meant, job["name"], (), False)
-            text, phrases = (checked, phrases + more) if checked != meant else (text, phrases)
-        doubtful = seen.doubtful
-        if text != seen.text:  # The lines have moved. What is left is somewhere on the page.
-            seen, doubtful = seen._replace(text=text, lines=[Line(0, 0, 0, 1000, 1000, int(100 * seen.certainty))]), [(0, len(text))]
-        seen = seen._replace(text=mask_misread(mask_texts(text)[0], doubtful) if job["redact"] else text, phrases=phrases, held=held)
+        before = seen.text
+        text, phrases, held = _screened_as_meant(before, job["name"])
+        if job["redact"]:
+            before = mask_misread(mask_texts(before)[0], seen.doubtful)
+            text, phrases, _ = _screened_as_meant(before, job["name"])
+        if text != before:  # The lines have moved. What is left is somewhere on the page.
+            seen = seen._replace(lines=[Line(0, 0, 0, 1000, 1000, int(100 * seen.certainty))])
+            text = mask_misread(mask_texts(text)[0], [(0, len(text))]) if job["redact"] else text
+        seen = seen._replace(text=text, phrases=phrases, held=held)
     return json.dumps(seen._replace(doubtful=[])).encode()
+
+
+def _screened_as_meant(text: str, name: str) -> tuple[str, int, bool]:
+    """As ``_screened``, also for an order that was misread."""
+    text, phrases, held = _screened(text, name, (), False)
+    if not held and (meant := as_meant(text)) != text:
+        checked, more, held = _screened(meant, name, (), False)
+        text, phrases = (checked, phrases + more) if checked != meant else (text, phrases)
+    return text, phrases, held
 
 
 def _look_at_names(job: dict[str, Any]) -> bytes:
@@ -694,12 +699,15 @@ def _screen_again(job: dict[str, Any]) -> bytes:
 
 
 def _mask_again(job: dict[str, Any]) -> bytes:
-    """The name and title that a file gets under the masking rules of today, or nothing when they leave all that is stored as it is."""
+    """The name and title that a file gets under the masking rules of today, or nothing when they leave all that is stored as it is.
+
+    A file that lost phrases is always read again.
+    """
     signal.alarm(_MOST_SECONDS)
     found = []
     for text, names in job["texts"]:
         masked = mask_texts(text, *names)
-        found.append(None if masked == [text, *names] else masked[1:3])
+        found.append(None if masked == [text, *names] and findings.TAKEN_OUT not in text else masked[1:3])
     return json.dumps(found).encode()
 
 

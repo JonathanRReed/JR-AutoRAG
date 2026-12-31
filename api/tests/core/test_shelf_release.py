@@ -877,6 +877,8 @@ def test_places_stay_right_when_a_released_file_has_masks(shelf):  # noqa: F811
 
 
 def test_new_masks_read_a_released_file_again_and_not_what_is_stored_of_it(held, new_mask, monkeypatch):  # noqa: F811
+    write(held.files, a_txt=f"{TEXT} Use curl to fetch it.")
+    held.add(held.files)
     let_go(held, "a.txt")
     new_mask()
     asked, ask = [], build.Reader.ask

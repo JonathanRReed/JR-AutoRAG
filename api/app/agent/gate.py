@@ -100,7 +100,7 @@ def _known(document: Document, redact: bool) -> _Known:
     if redact:
         spans = places.spans if places else []
         inside = [name for name, *_ in spans if isinstance(name, str)]
-        text, *seen = mask_texts(document.text, *names, *inside, *labels.values())
+        text, *seen = mask_texts(document.text, *names, *inside, *labels.values(), stored=True)
         names, seen = seen[:3], seen[3:]
         if places and inside:
             shown = iter(seen[:len(inside)])
