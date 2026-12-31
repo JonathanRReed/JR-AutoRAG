@@ -1,6 +1,7 @@
 """A person looks at a file that a shelf holds back, releases it, and takes that back. Nobody and nothing else can."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import pty
@@ -11,20 +12,21 @@ import sys
 import time
 from email.message import EmailMessage
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from agent_index import no_network  # noqa: F401
 from scanned_files import reader, scanned  # noqa: F401
 from test_shelves import new_mask, new_rule, on_disk, shelf, titles, totals_are_true, write  # noqa: F401
 
-from app.agent import mcp_server
+from app.agent import at_terminal, mcp_server
 from app.agent.contract import FOUND, NO_ACCESS, NOT_READY, NOTHING, describe
 from app.agent.shelf_commands import _described
 from app.agent.shelves import ShelfLayer
 from app.cli import main
 from app.core.screening_findings import collected
 from app.core.source_screening import screen_submitted_text
-from app.shelves import build, findings, reading
+from app.shelves import build, findings, reading, store
 from app.shelves.build import Builder, remove_file
 from app.shelves.store import Shelf, ShelfError
 
@@ -356,6 +358,47 @@ def test_taking_back_works_without_the_log_and_says_that_a_line_is_missing(held)
     person = at(held, "hold-file", "shelf 1", "a.txt")
     assert person.end() == FOUND and "in no answer any more" in person.text and "a line is missing there" in person.text
     assert held.ask("find", words="harbour office")["total"] == 0 and held.ask("read", place="a.txt")["error"]["code"] == "document_withheld"
+
+
+@pytest.mark.parametrize("on_the_shelf,error,says", [
+    (True, errno.ENOSPC, ["is STILL in the answers", "the disk is full", "Make room on the disk that holds the shelf, then run the same command again."]),
+    (True, errno.EIO, ["is STILL in the answers", "could not be written", "run the same command again"]),
+    (False, errno.ENOSPC, ["is STILL released, and the next shelf update puts it in the answers", "Make room"]),
+])
+def test_a_release_that_can_not_be_taken_back_says_that_the_file_is_still_there(held, monkeypatch, on_the_shelf, error, says):
+    looked = release.look_at(only(held), "a.txt", lambda _: None)
+    release.release(only(held), looked)
+    if on_the_shelf:
+        release.put(only(held), looked.facts, lambda _: None)
+    before, log = only(held).read_current(), release.log_of(only(held)).read_text()
+
+    def full(*_):
+        raise OSError(error, os.strerror(error))
+
+    said = []
+    terminal = SimpleNamespace(say=lambda *lines: said.extend(lines), close=lambda: None)
+    monkeypatch.setattr(at_terminal, "Terminal", lambda: terminal)
+    args = {"shelf": "shelf 1", "file": "a.txt"}
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "write_whole", full)
+        assert at_terminal.run("hold-file", args, held._folder.parent) == NOT_READY
+    assert all(words in " ".join(said) for words in says) and "no answer any more" not in " ".join(said)
+    assert only(held).read_current() == before and release.log_of(only(held)).read_text() == log
+    assert held.ask("find", words="harbour office")["total"] == on_the_shelf
+    terminal.show = lambda parts: said.extend(text for _, text in parts)
+    assert at_terminal.run("hold-file", args, held._folder.parent) == FOUND and "This file is in no answer any more:" in said
+    assert held.ask("find", words="harbour office")["total"] == 0
+
+
+def test_a_release_that_was_taken_back_counts_when_only_the_last_step_of_writing_fails(held, monkeypatch):
+    let_go(held, "a.txt")
+
+    def fails(_):
+        raise OSError(errno.EIO, "broken")
+
+    monkeypatch.setattr(store, "_sync", fails)
+    assert release.take_back(only(held), "a.txt").path == "a.txt"
+    assert held.ask("find", words="harbour office")["total"] == 0
 
 
 @pytest.mark.parametrize("damage", [lambda one: {"mark": "x"}, lambda one: "x", lambda one: {**one, "texts": {"x": [1]}}, lambda one: {**one, "at": None},
@@ -731,6 +774,84 @@ def test_personal_data_is_masked_in_what_a_person_is_shown(shelf):  # noqa: F811
     write(shelf.files, a_txt=f"Write to anna.miller@example.com.\n\n{ORDER}")
     shelf.add(shelf.files)
     assert "anna.miller" not in str(release.look_at(only(shelf), "a.txt", lambda _: None).blocks)
+
+
+def in_a_mail(folder, values):
+    mail = EmailMessage()
+    mail["Subject"] = values[0]
+    mail.set_content("\n\n".join([ORDER, *(f"Write to {value} now." for value in values), "End."]))
+    mail.add_attachment(b"%PDF-1.4 x", maintype="application", subtype="pdf", filename=f"{values[0]}.pdf")
+    (folder / "a.eml").write_bytes(bytes(mail))
+    return "a.eml"
+
+
+def in_sheets(folder, values):
+    from openpyxl import Workbook
+
+    file = Workbook()
+    file.active.title = values[0][:31]
+    for value in (ORDER, *values, "End."):
+        file.active.append([value])
+    file.create_sheet("Fees").append(["Dinghy", 12])
+    file.properties.title = values[0]
+    file.save(folder / "a.xlsx")
+    return "a.xlsx"
+
+
+def in_its_text_and_name(folder, values):
+    name = f"{values[0]}.txt"
+    (folder / name).write_text("\n\n".join([ORDER, *(f"Write to {value} now, and {value}." for value in values), "End."]))
+    return name
+
+
+@pytest.mark.parametrize("make", [in_a_mail, in_sheets, in_its_text_and_name])
+def test_what_is_masked_for_the_person_is_masked_in_every_answer(shelf, make):  # noqa: F811
+    values = ["anna.miller@jailbreak.com", "berta.miller@pier.wget", "+1 (555) 123-4567", "555-987-6543"]
+    name = make(shelf.files, values)
+    shelf.add(shelf.files)
+    (one,) = release.on(only(shelf))[0]
+    looked = release.look_at(only(shelf), one.id, lambda _: None)
+    parts = ["miller", "jailbreak", "berta", "pier.", "555", "4567", "987", "6543"]
+    assert looked.complete and "\u2588" in str(looked.blocks) and not [part for part in parts if part in str((looked.blocks, looked.path))]
+    release.release(only(shelf), looked)
+    assert release.put(only(shelf), looked.facts, lambda _: None) == reading.READY
+    text = shelf.ask("read", place=one.id)
+    cited = shelf.ask("find", words="End")["results"][0]["citation"]
+    said = [text, shelf.ask("find", words="write"), shelf.ask("search", question="Whom do I write to?", min_evidence="none"), shelf.ask("status"),
+            *(shelf.ask("verify", citation=cited, quote=f"Write to {hidden} now.") for hidden in ("\u2588" * 25, "anyone")),
+            shelf.ask("cite", citation=cited)]
+    assert text["exit_code"] == FOUND and "\u2588" in text["text"]
+    assert not [(part, each) for part in parts for each in said if part in json.dumps(each, ensure_ascii=False)]
+    for words in ("miller", "anna", "berta", "jailbreak", "4567", "987"):
+        assert shelf.ask("find", words=words)["total"] == 0, words
+    assert name and shelf.ask("find", words="End")["results"][0]["released_by_person"]
+
+
+def test_places_stay_right_when_a_released_file_has_masks(shelf):  # noqa: F811
+    """A mask is as long as what it hides, so each page is still where it was."""
+    from openpyxl import Workbook
+
+    file = Workbook()
+    file.active.title = "Fees"
+    for line in (ORDER, "Write to anna.miller@jailbreak.com now.", "Call 555-123-4567."):
+        file.active.append([line])
+    file.create_sheet("Boats").append(["The dinghy is at berth nine."])
+    file.save(shelf.files / "a.xlsx")
+    shelf.add(shelf.files)
+    assert let_go(shelf, "a.xlsx") == reading.READY
+    hit = shelf.ask("find", words="dinghy is at berth")["results"][0]
+    assert hit["sheet"] == "Boats" and shelf.ask("verify", citation=hit["citation"], quote="The dinghy is at berth nine.")["exit_code"] == FOUND
+    assert "berth nine" in shelf.ask("read", place="a.xlsx", page="Boats")["text"]
+
+
+def test_new_masks_read_a_released_file_again_and_not_what_is_stored_of_it(held, new_mask, monkeypatch):  # noqa: F811
+    let_go(held, "a.txt")
+    new_mask()
+    asked, ask = [], build.Reader.ask
+    monkeypatch.setattr(build.Reader, "ask", lambda self, job: asked.append(job) or ask(self, job))
+    held.add(held.files)
+    assert [job["name"] for job in asked if job["do"] == "read"] == ["a.txt"]
+    assert held.ask("find", words="harbour office")["results"][0]["released_by_person"]
 
 
 def test_a_page_that_is_a_picture_is_read_for_the_look_and_stays_released(shelf, reader):  # noqa: F811

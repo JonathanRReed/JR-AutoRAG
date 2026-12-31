@@ -180,7 +180,7 @@ jr-autorag shelf held contracts                # the list
 jr-autorag shelf held contracts 1a2b3c4d5e6f   # one file from it
 ```
 
-The second command reads the file again and shows its name, each sentence that holds it back and the text around it. That includes the title inside the file and the names of its sheets and attachments. It waits for Enter whenever the screen is full. Lines from the file begin with `|` or `>`, and `>` marks what was found. Signs that could steer your terminal are written out, such as `<U+001B>`. Personal data is masked if the shelf masks it.
+The second command reads the file again and shows its name, each sentence that holds it back and the text around it. That includes the title inside the file and the names of its sheets and attachments. It waits for Enter whenever the screen is full. Lines from the file begin with `|` or `>`, and `>` marks what was found. Signs that could steer your terminal are written out, such as `<U+001B>`. Personal data is masked if the shelf masks it, and what is masked there is masked in every answer.
 
 Then it asks whether you release this one file, and you type the number it shows. There's no way to release several files at once. Screening can miss things, so if you don't know the file, open it and read it first.
 
@@ -200,7 +200,7 @@ To take a release back:
 jr-autorag shelf hold-file contracts 1a2b3c4d5e6f
 ```
 
-The file is gone from searches, `read` and old citations when the command ends. If an update is running, the file comes back to the list of held files with the next one.
+The file is gone from searches, `read` and old citations when the command ends. If an update is running, the file comes back to the list of held files with the next one. On a full disk the command can fail. Then it says that the file is still in the answers: make room and run it again.
 
 A file beside the shelf, such as `contracts.releases.log`, notes each release and each time one was taken back: the account, the time, the file with its SHA-256, and the version of the screening. If a release is cut off in the middle, there can be a line for one that didn't happen. Taking a release back also works when the note can't be written, and the command says that the line is missing. The list shows how things stand.
 
