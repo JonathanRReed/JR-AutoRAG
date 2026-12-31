@@ -8,7 +8,7 @@ import sys
 
 import numpy as np
 import pytest
-from agent_index import agent, Agent, either, folder, LEASE, no_network, shelf_agent  # noqa: F401
+from agent_index import agent, Agent, either, folder, LEASE, mistyped, no_network, shelf_agent  # noqa: F401
 from test_adding_files import Vectors
 from test_screening_enforcement import DIRECTED_TEXT, FLAG_MARKER
 
@@ -336,8 +336,9 @@ def test_verify_one_quote(agent):  # noqa: F811
     assert check["nearest"]["text"] == "a notice period of three months"
     assert check["nearest"]["differences"] == [{"yours": "six", "original": "three"}]
     assert verify("completely unrelated words here")[1]["nearest"] is None
-    assert verify("x", hit["citation"][:-1] + "z")[1]["status"] == "bad_citation"
-    foreign = citations.Citation("0000", *citations.parse(hit["citation"])[1:])
+    assert verify("x", mistyped(hit["citation"]))[1]["status"] == "bad_citation"
+    current = citations.parse(hit["citation"])
+    foreign = current._replace(index="0000" if current.index != "0000" else "0001")
     assert verify("x", str(foreign))[1]["status"] == "other_index"
 
 

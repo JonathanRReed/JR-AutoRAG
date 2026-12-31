@@ -29,6 +29,13 @@ LEASE = ("The lease begins in March.", "The tenant may end the lease with a noti
          "Dogs are allowed in the garden.")
 
 
+def mistyped(citation: str) -> str:
+    """Change one check character. The last character of the whole id is part of the length."""
+    head, place = citation.split("-", 1)
+    wrong = "z" if head[-1] != "z" else "a"
+    return f"{head[:-1]}{wrong}-{place}"
+
+
 def saved(thing: Any) -> bytes:
     out = io.BytesIO()
     thing.save(out)
