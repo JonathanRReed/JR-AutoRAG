@@ -191,12 +191,24 @@ def table_units(
     return tables
 
 
+def table_document(screener: SourceScreener, doc_id: str) -> tuple[str, set[int], str] | None:
+    """Read only a screened, current copy, with the caller's masking."""
+    doc = screener.stored_document(doc_id)
+    assessment = screener.assess(doc_id)
+    if not doc or assessment.withheld or assessment.content_sha256 != content_sha256(doc.text):
+        return None
+    doc = screener.as_read(doc)
+    positions = str(doc.metadata.get("table_continuations", ""))
+    continuations = {int(s) for s in positions.split(",") if s.isdecimal() and len(s) <= 12}
+    return doc.text, continuations, assessment.content_sha256
+
+
 def add_table_units(
     passages: Iterable[dict], chunks: list[EvidenceChunk], screener: SourceScreener, *, redact: Callable[[str], str] = str,
 ) -> None:
     """Annotate only the prompt copies of screened passages, including isolated row hits."""
     by_id = {chunk.id: chunk for chunk in chunks}
-    documents: dict[str, tuple[str, set[int]]] = {}
+    documents: dict[str, tuple[str, set[int], str] | None] = {}
     found: dict[tuple[str, int, int], list[tuple[int, int, str]]] = {}
     budget = _BUDGET
     for passage in passages:
@@ -208,15 +220,10 @@ def add_table_units(
         if start is None or end is None or not ("|" in original or "\t" in original):
             continue
         if chunk.doc_id not in documents:
-            doc = screener.stored_document(chunk.doc_id)
-            assessment = screener.assess(chunk.doc_id)
-            if not doc or assessment.withheld or assessment.content_sha256 != content_sha256(doc.text):
-                continue
-            doc = screener.as_read(doc)
-            positions = str(doc.metadata.get("table_continuations", ""))
-            continuations = {int(s) for s in positions.split(",") if s.isdecimal() and len(s) <= 12}
-            documents[chunk.doc_id] = (doc.text, continuations)
-        text, continuations = documents[chunk.doc_id]
+            documents[chunk.doc_id] = table_document(screener, chunk.doc_id)
+        if not (document := documents[chunk.doc_id]):
+            continue
+        text, continuations, _ = document
         if start < 0 or end > len(text) or text[start:end] != original:
             continue
         # A preview and its longer copy share one reading.

@@ -32,6 +32,7 @@ from ..schemas.config import RETRIEVAL_PRESETS, AppConfig, ClientDataPolicy
 from .abstention import AbstentionResult, get_abstention_rules
 from . import semantic_evidence
 from .table_evidence import table_evidence
+from .table_rows import label_table_rows
 from .table_units import add_table_units, contains_table, render_table_passages
 from .research import follow_references, follow_up_query
 from .adaptive_gate import AdaptiveGate, GateDecision
@@ -3375,11 +3376,11 @@ class Orchestrator:
                 # Aggregation sorts by retrieval rank; put verified sources first again.
                 chunks = order_by_trust(aggregate_evidence(chunks + extra_context))
 
-        rows = table_evidence(contextual_query, chunks, self._read_documents(), self._source_screener, document_ids)
+        tables = {}
+        rows = table_evidence(contextual_query, chunks, self._read_documents(), self._source_screener, document_ids, tables)
         retrieval_details["table_spans"] = len(rows)
         if rows:
             redactor.register_chunks(rows)
-            chunks = order_by_trust([*rows, *chunks])
 
         # Adjacent-span auto-merge right before cohort poisoning guard and compression.
         adjacent_chunks_merged = 0
@@ -3423,6 +3424,9 @@ class Orchestrator:
                         }
                         redactor.register_chunks(chunks)
         retrieval_details["adjacent_chunks_merged"] = adjacent_chunks_merged
+        # Merging a requested row back into a long passage can put it beyond the preview again.
+        if rows:
+            chunks = order_by_trust([*rows, *chunks])
 
         poisoning_guard = getattr(cfg_retrieval, "corpus_poisoning_guard", "flag")
 
@@ -3643,6 +3647,10 @@ class Orchestrator:
                     added = kept_added
                     if not added:
                         block = ""
+            block = label_table_rows(
+                block, evidence_boundary, {numbers[c.id]: c for c in added}, self._source_screener, room,
+                query=query, datamark_unverified=datamark_unverified, redact=redactor.text, tables=tables,
+            )
             for chunk in added:
                 if chunk.id not in flare_numbers:
                     flare_numbers[chunk.id] = numbers[chunk.id]
@@ -3865,6 +3873,11 @@ Follow column units and exceptions such as per share. Never guess a unit. Do not
                 )
                 if not context_text and (removed_chars or room <= 0):
                     compression_details["no_room"] = True
+            if self._provider is not None:
+                context_text = label_table_rows(
+                    context_text, evidence_boundary, dict(enumerate(ordered_chunks, 1)), self._source_screener, room,
+                    query=query, datamark_unverified=datamark_unverified, redact=redactor.text, tables=tables,
+                )
             trust_by_chunk = {chunk.id: chunk.trust_level for chunk in chunk_list}
             for citation in citation_payload:
                 citation["trust_level"] = trust_by_chunk.get(str(citation.get("id")), "unverified")
