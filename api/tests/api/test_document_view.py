@@ -14,10 +14,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core import auth as auth_module
+from app.core import document_view
 from app.core.artifact_builder import ArtifactStatus
 from app.core.auth import APIKeyAuth
 from app.core.document_parser import parser_result_from_text, parser_result_to_metadata
-from app.core.documents import Document, content_sha256
+from app.core.document_view import DocumentView
+from app.core.documents import Document, DocumentStore, content_sha256
 from app.core.graph_rag import Community, Entity, EntityType, GraphRAG, Relationship
 from app.core.hierarchy import HierarchyBuilder
 from app.core.places import Places, from_metadata, place_of, to_metadata
@@ -380,3 +382,58 @@ def test_a_preview_never_holds_more_than_the_stored_text(own_computer, monkeypat
     preview = own_computer.client.get("/documents/old/preview").text
     assert taken_out not in preview and "[FILTERED] now." in preview
     assert taken_out not in own_computer.client.get("/documents").text
+
+
+@pytest.fixture
+def saved(tmp_path):
+    """Two documents, and what the first start keeps about them."""
+    store = DocumentStore(tmp_path / "documents.db")
+    store.upsert(Document("paper", f"Letter to {EMAIL}", TEXT, {**to_metadata(Places("page", PAGES), {1: f"Page of {EMAIL}"}), "sender": PHONE}))
+    store.upsert(Document("plain", "Plain", "The office is closed on Sundays.", {}))
+    path = tmp_path / "document_view.json"
+    first = DocumentView(path, store.index_secret)
+    first.prepare(store)
+    return SimpleNamespace(store=store, path=path, first=first, new=lambda: DocumentView(path, store.index_secret))
+
+
+def _searched(monkeypatch) -> list[str]:
+    searched: list[str] = []
+    real = document_view.mask_texts
+    monkeypatch.setattr(document_view, "mask_texts", lambda *texts, stored: searched.append(texts[0]) or real(*texts, stored=stored))
+    return searched
+
+
+def test_a_new_start_masks_the_same_without_a_search(saved, monkeypatch) -> None:
+    searched, view = _searched(monkeypatch), saved.new()
+    for document in saved.store.list():
+        assert view.masked(document) == saved.first.masked(document)
+    assert searched == []
+    _assert_nothing_personal(json.dumps(vars(view.masked(saved.store.get("paper"))), ensure_ascii=False))
+
+
+def test_the_saved_file_holds_no_text(saved) -> None:
+    kept = saved.path.read_text()
+    _assert_nothing_personal(kept)
+    assert not any(word in kept for word in ("office", "Payroll", "Plain", content_sha256(TEXT)))
+    assert saved.path.stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize("damage", [lambda text: text.replace("[", "[ ", 1), lambda text: text[:-9], lambda text: "", lambda text: "\ud800".encode("utf-8", "replace").decode() * 3])
+def test_a_damaged_file_is_not_used(saved, monkeypatch, damage) -> None:
+    saved.path.write_text(damage(saved.path.read_text()))
+    searched, view = _searched(monkeypatch), saved.new()
+    assert view.masked(saved.store.get("paper")) == saved.first.masked(saved.store.get("paper"))
+    assert len(searched) == 1
+
+
+def test_only_what_changed_is_searched_again(saved, monkeypatch) -> None:
+    searched = _searched(monkeypatch)
+    saved.store.upsert(Document("plain", "Plain", f"Call {PHONE}.", {}))
+    saved.store.delete("paper")
+    view = saved.new()
+    view.prepare(saved.store)
+    assert searched == ["Plain"] and view.masked(saved.store.get("plain")).text == f"Call {'█' * len(PHONE)}."
+    assert list(json.loads(saved.path.read_text().split("\n", 1)[1])) == ["plain"]
+    monkeypatch.setattr(document_view, "masking_rules", lambda: "other rules")
+    saved.new().prepare(saved.store)
+    assert searched == ["Plain", "Plain"]

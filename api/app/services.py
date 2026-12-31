@@ -199,7 +199,7 @@ class ServiceContainer:
         self.retrieval_engine.start_loading(
             build=not index_loaded, on_index_changed=self.orchestrator.sync_derived_from_retriever)
         self.ingest.resume()
-        self.document_view = DocumentView()
+        self.document_view = DocumentView(data_dir / "document_view.json", self.document_store.index_secret)
         self._prepare_document_view()
 
         # Register orchestrator in global state for traces.py access
