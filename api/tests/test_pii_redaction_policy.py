@@ -1318,3 +1318,31 @@ def test_a_change_of_the_masking_is_noticed() -> None:
                   pii_detector._ESCAPED_BREAK, pii_detector._WRITTEN_SSN, pii_detector._IP_BAD_BEFORE, pii_detector._IP_BAD_AFTER))
     assert (pii_detector.MASKING_VERSION, hashlib.sha256(code.encode()).hexdigest()[:12]) == (4, "5006c6ba2e71"), \
         "If mask_texts hides something else now, raise MASKING_VERSION. Then put the new digest here."
+
+
+@pytest.mark.parametrize("text", [
+    # The total of one row and the year that starts the next one.
+    "2015 | 68166 | 771 | N/A | 391341\n2016 | 177077 | 142643",
+    "2018 | 5127276 | 58261\n2019 | 5371635",
+    "Total 391341\r2016 142643",
+    # A column of figures.
+    "250\n300\n350\n4000\n4500",
+    "350\n40\n2016",
+    # Decimal numbers, and years after a footnote sign.
+    "Rates 149.739152 and 57957.9551 and 391341.2016",
+    "Forecast 20242 2025 2026 2027",
+])
+def test_table_figures_are_no_personal_numbers(text):
+    assert redact_text(text)[0] == text
+
+
+@pytest.mark.parametrize("number", [
+    "202-694-5148", "202 694 5148", "202.694.5148", "2026945148", "202 6945148", "202694-5148", "(202) 694-5148", "(202)694-5148",
+    "(202)6945148", "1-202-694-5148", "+1 202 694 5148", "+1202694 5148", "202\u00a0694\u00a05148",
+    # Broken over two lines.
+    "202-694\n5148", "202 694\n5148", "202\n694-5148", "202\n694 5148", "(202)\n694-5148", "(202)694\n5148", "(202)\n6945148", "+1 202694\n5148",
+    "219-09-9999", "219 09 9999", "219.09.9999", "219099999", "219-09\n9999", "219\n09-9999", "219 09\n9999",
+])
+def test_written_personal_numbers_stay_masked(number):
+    masked = redact_text(f"Reach me at {number} today")[0]
+    assert not re.search(r"\d", masked) and masked.startswith("Reach me at ") and masked.endswith(" today")
