@@ -9,6 +9,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -431,6 +432,50 @@ def test_models_on_an_apple_gpu_take_turns(device: str, together: int):
 
     assert answers == [["a"]] * 4
     assert most == together
+
+
+@pytest.mark.parametrize(("device", "gb", "expected"), [
+    ("mps:0", 16, [2, 4]),
+    ("mps:0", 8, [2, 3, 4]),
+    ("cpu", 16, []),
+    ("cuda:0", 16, []),
+])
+def test_release_unused_apple_gpu_memory_between_batches(monkeypatch, device, gb, expected):
+    batches, releases = [], []
+    driver = iter([1_100_000_000, 3_000_000_000, 2_000_000_000, 3_000_000_000])
+    mps = SimpleNamespace(
+        current_allocated_memory=lambda: 1_000_000_000,
+        driver_allocated_memory=lambda: next(driver),
+        recommended_max_memory=lambda: gb * 1_000_000_000,
+        empty_cache=lambda: releases.append(len(batches)),
+    )
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(mps=mps))
+
+    class Model:
+        hook = None
+
+        def register_forward_hook(self, hook, **kwargs):
+            assert self.hook is None
+            self.hook = hook
+
+        def encode(self, texts):
+            for start in range(0, len(texts), 4):
+                batch = texts[start:start + 4]
+                batches.append(batch)
+                if self.hook:
+                    assert self.hook(self, (batch,), batch) is None
+            return texts
+
+        predict = encode
+
+    model = Model()
+    model.device = device
+    model_store.take_turns_on_apple_gpu(model)
+    model_store.take_turns_on_apple_gpu(model)
+    assert model.encode(list(range(9))) == list(range(9))
+    assert model.predict([10]) == [10]
+    assert list(map(len, batches)) == [4, 4, 1, 1]
+    assert releases == expected
 
 
 def test_the_model_runtime_is_told_to_report_nothing():

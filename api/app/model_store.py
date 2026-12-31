@@ -538,6 +538,17 @@ _loaded: weakref.WeakValueDictionary[tuple, Any] = weakref.WeakValueDictionary()
 _APPLE_GPU_TURN = threading.RLock()
 
 
+def _release_apple_gpu_cache(model: Any, inputs: Any, output: Any) -> None:
+    """Check after each batch, even when one encode call processes a whole document."""
+    from torch import mps
+
+    # Keep the weights and live tensors out of the budget. Reuse small buffers, but
+    # don't keep a set of large buffers for every different passage length.
+    spare = mps.driver_allocated_memory() - mps.current_allocated_memory()
+    if spare > mps.recommended_max_memory() // 16:
+        mps.empty_cache()
+
+
 def take_turns_on_apple_gpu(model: Any) -> Any:
     """The model, with one call at a time on an Apple GPU, over all models. Other devices stay as they are.
 
@@ -554,6 +565,8 @@ def take_turns_on_apple_gpu(model: Any) -> Any:
                 return call(*args, **options)
         return wait_then_call
 
+    if hasattr(model, "register_forward_hook"):
+        model.register_forward_hook(_release_apple_gpu_cache, always_call=True)
     for name in ("encode", "predict"):
         if hasattr(model, name):
             setattr(model, name, in_turn(getattr(model, name)))
