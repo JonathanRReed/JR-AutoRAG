@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import gc
 import os
 import sys
 import tempfile
@@ -78,6 +79,8 @@ def _close_test_services():
         for cls in (services.ServiceContainer, DocumentStore, ExamStore, persistence.DiskCacheBase):
             track(cls)
         yield
+        # Closing collects garbage through every loaded library, which takes longer than most tests. Python does it now and then anyway.
+        patch.setattr(gc, "collect", lambda *_: 0)
         for ref in reversed(containers):
             if (container := ref()) is not None:
                 container.exam.close()
