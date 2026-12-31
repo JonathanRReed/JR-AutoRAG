@@ -2946,6 +2946,9 @@ test("Ask and the Library say how far a new index is, until it stands", async ()
   serverA.preparing = { ready: false, step: "meaning", done: 5, total: 1000 };
   await poll();
   expect(shown()).toEqual(["Search by meaning is being prepared: 5 of 1,000."]);
+  serverA.preparing = { ready: false, step: "meaning", percent: 40 };
+  await poll();
+  expect(shown()).toEqual(["Search by meaning is being prepared: 40%."]);
   serverA.preparing = { ready: true };
   await poll();
   expect(lines()).toEqual([]);

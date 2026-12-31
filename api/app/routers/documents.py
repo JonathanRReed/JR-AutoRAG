@@ -339,7 +339,8 @@ def list_unread_documents(request: Request, container: ServiceContainer = Depend
 
 @router.get("/preparing")
 def preparing(container: ServiceContainer = Depends(get_container)) -> dict[str, Any]:
-    """Whether the search index stands. If not, how many of all documents can be found, first by words and then by meaning.
+    """Whether the search index stands. If not, how many of all documents can be found, first by words and then by meaning,
+    or with access keys how many tens of percent.
 
     ``old_files_left``: vectors, graphs or kept answers made before masking was turned on couldn't be deleted yet. The app tries again.
     """

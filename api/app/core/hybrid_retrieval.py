@@ -51,6 +51,7 @@ from ..embedding_profiles import (
 from ..model_store import (
     EXTRA_COMMAND, GET_COMMAND, LIGHT_MODELS, LOAD_LOCK, ModelMissing, can_load_again, load_reranker, shared_model,
 )
+from .auth import get_auth
 from .cache import get_cache_manager
 from .added_lines import added_lines
 from .chunking import Chunk, ChunkingStrategy, get_chunker
@@ -254,19 +255,27 @@ question_search: ContextVar[QuestionSearch | None] = ContextVar("question_search
 
 @dataclass(frozen=True)
 class Preparing:
-    """How far a new index is: the documents that can be found by their words, and after that those the search model has read."""
+    """How far a new index is: the documents that can be found by their words, and after that those the search model has read.
+
+    With access keys, who asks may not know of every document. Then it says tens of percent and no counts.
+    """
 
     step: Literal["words", "meaning"]
     done: int
     total: int
 
     @property
+    def _percent(self) -> int:
+        return self.done * 10 // max(self.total, 1) * 10
+
+    @property
     def notice(self) -> str:
         what = "Search by meaning is" if self.step == "meaning" else "Your documents are"
-        return f"{what} being prepared: {self.done:,} of {self.total:,}."
+        return f"{what} being prepared: {f'{self._percent}%' if get_auth().require_auth() else f'{self.done:,} of {self.total:,}'}."
 
     def as_field(self) -> dict[str, Any]:
-        return {"ready": False, "step": self.step, "done": self.done, "total": self.total}
+        far = {"percent": self._percent} if get_auth().require_auth() else {"done": self.done, "total": self.total}
+        return {"ready": False, "step": self.step, **far}
 
 
 class IndexNotReady(RuntimeError):
@@ -2518,8 +2527,10 @@ class HybridRetrievalEngine:
             self._rebuild_trees_parallel(on_progress=on_progress, docs=docs)
 
         def graph_is_wanted() -> bool:
-            """False when a changed document waits for this build. The graph is made again or dropped then."""
+            """False when a changed document or setting waits for this build. The graph is made again or dropped then."""
             nonlocal text_change
+            if self._stops_now:
+                return False
             change = self._last_text_change()[0]
             if change != text_change:
                 if self._source_hashes(self._docs.list()) != self._indexed_source_hashes:
