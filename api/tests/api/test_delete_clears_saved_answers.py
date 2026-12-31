@@ -78,9 +78,6 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[TestC
     # The logger the delete clears is the one the orchestrator writes to, under this test's directory.
     assert container.orchestrator._decision_logger is get_decision_logger()
     assert tmp_path in get_decision_logger().log_dir.parents
-    from app.core import retention
-
-    retention.resume()
     app.dependency_overrides[get_container] = lambda: container
     try:
         yield TestClient(app), container

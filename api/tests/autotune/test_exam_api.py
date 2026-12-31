@@ -90,7 +90,6 @@ def _retention(container, client, ids):
     container.config_store.write(raw)
     container.document_store._conn.execute("UPDATE documents SET text_stored_at = ? WHERE id = ?", (1.0, ids[0]))
     container.document_store._conn.commit()
-    retention.resume()
     assert retention.purge(container)
 
 

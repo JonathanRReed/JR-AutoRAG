@@ -85,7 +85,7 @@ class Layer(Answers):
                 code, content = await self._search(args, user_id, progress)
             else:
                 if command == "find":
-                    await self._until_loaded(False, False, progress)
+                    await self._until_loaded(False, False, progress, find=True)
                 elif command == "status":
                     await self._soon_read()
                 code, content = await asyncio.to_thread(self._run, command, args, user_id)
@@ -140,12 +140,13 @@ class Layer(Answers):
         looked_at = sorted([d.id, hashes[d.id], gate.title(d), gate.known(d).path] for d in documents)
         return self._seal.of("order", self._version(gate), *made_with, serialize(looked_at))[:12]
 
-    def _waiting(self, documents: Iterable[Document]) -> tuple[list[Document], list[Document]]:
+    def _waiting(self, documents: Iterable[Document], *, words_only: bool = False) -> tuple[list[Document], list[Document]]:
         """Those that search does not find in full yet, and those that could not be read."""
-        engine, unread = self._container.retrieval_engine, self._unread()
+        engine = self._container.retrieval_engine
+        unread = set() if words_only else self._unread()
         preparing = engine.preparing()
         no_words = preparing is not None and preparing.step == "words"
-        if preparing is not None:
+        if preparing is not None and not words_only:
             unread |= engine.unread_documents()
         waiting, failed = [], []
         for document in documents:
@@ -156,13 +157,17 @@ class Layer(Answers):
                 waiting.append(document)
         return waiting, failed
 
-    def _index_block(self, gate: Gate, documents: list[Document]) -> dict[str, Any]:
+    def _index_block(self, gate: Gate, documents: list[Document], *, words_only: bool = False) -> dict[str, Any]:
         engine = self._container.retrieval_engine
-        waiting, _ = self._waiting(documents)
+        waiting, _ = self._waiting(documents, words_only=words_only)
         preparing = engine.preparing()
+        if words_only and preparing is not None and preparing.step != "words":
+            preparing = None
+        # Loading a model cannot make an already indexed word lookup incomplete.
+        reading_vectors = not words_only and engine.loading() and engine._missing()
         return {
             "id": self.index, "version": self._version(gate), "documents": len(documents), "waiting": len(waiting),
-            "complete": not (waiting or preparing or engine._index_building or engine.loading() and engine._missing()),
+            "complete": not (waiting or preparing or engine._index_building or reading_vectors),
             **({"preparing": preparing.as_field()} if preparing else {}),
         }
 
@@ -257,7 +262,7 @@ class Layer(Answers):
         documents = self._filtered(gate, everything, args)
         return gate, everything, documents, {document.id: masked for document in documents if (masked := gate.masked(document))}
 
-    async def _until_loaded(self, dense: bool, rerank: bool, progress: Progress) -> None:
+    async def _until_loaded(self, dense: bool, rerank: bool, progress: Progress, *, find: bool = False) -> None:
         engine = self._container.retrieval_engine
         give_up = time.monotonic() + _MODEL_WAIT
 
@@ -266,6 +271,8 @@ class Layer(Answers):
             return preparing is not None and preparing.step == "words" or engine._index_building and not engine._chunks
 
         def loading() -> bool:
+            if find:
+                return no_words()
             status = engine.get_model_status()
             return (no_words()
                     or dense and status["embedding_model"]["status"] in _LOADING
@@ -285,7 +292,7 @@ class Layer(Answers):
 
     def _results(self, gate: Gate, args: dict[str, Any], everything: list[Document], chunks: list[Any],
                  parts: dict[str, Any], weights: dict[str, float], used: str, order: str, warnings: list[str]) -> tuple[int, dict[str, Any]]:
-        index = self._index_block(gate, everything)
+        index = self._index_block(gate, everything, words_only=args["profile"] == "words")
         cursor = _Cursor(self._seal, order, "search", args, "jr-autorag search " + _quoted(args["question"]))
         least = _LABELS.index(args["min_evidence"])
         page = _Page(args, cursor)
@@ -374,7 +381,7 @@ class Layer(Answers):
             holding = set().union(*found)
             indexed = engine._indexed_source_hashes
             documents = [d for d in documents if d.id in holding or d.id not in indexed or gate.known(d).masked or gate.known(d).cuts_words]
-        index = self._index_block(gate, everything)
+        index = self._index_block(gate, everything, words_only=True)
         page = _Page(args, _Cursor(self._seal, order, "find", args, "jr-autorag find " + _quoted(args["words"])))
         total = holders = 0
         full = False

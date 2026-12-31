@@ -19,6 +19,7 @@ from app.core.autotune.setups import ExamError, live_view
 from app.core.documents import Document, DocumentStore
 from app.core.hybrid_retrieval import HybridRetrievalEngine
 from app.core.ingest import IngestPipeline
+from app.core.persistence import close_disk_caches, get_disk_embedding_cache
 
 
 class Model(Vectors):
@@ -229,6 +230,26 @@ def test_closing_ends_the_reading(tmp_path, monkeypatch, store):
     reading.start()
     reading.join(20)
     assert not reading.is_alive() and engine._missing()
+
+
+@pytest.mark.parametrize("small", [False, True])
+def test_a_reader_finishing_after_shutdown_leaves_the_databases_closed(tmp_path, store, monkeypatch, small):
+    monkeypatch.setattr(hybrid_retrieval, "stored_as_int8", lambda _: small)
+    engine = engine_for(store, tmp_path / "indexes")
+    cache = get_disk_embedding_cache()
+    engine.index_documents([store.add(title="Quay", text="The crane stands on the quay.")], vectors=False)
+    model = engine._embedder
+    model.go.clear()
+    reading = ingest._READING_EXECUTOR.submit(engine.finish_vectors)
+    try:
+        assert model.started.wait(10)
+        close_disk_caches()
+        engine.close()
+        store.close()
+    finally:
+        model.go.set()
+        reading.result(10)
+    assert (store._conn, cache._conn) == (None, None)
 
 
 def test_a_trial_waits_until_every_document_is_read(store):

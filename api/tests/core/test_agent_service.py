@@ -15,12 +15,14 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from agent_index import FOLDER, write_files
 
 from app.agent import service
 from app.agent.client import default_data_dir
+from app.agent.contract import NOT_READY
 from app.agent.meeting import Meeting, run_dir
 
 API = Path(__file__).resolve().parents[2]
@@ -42,6 +44,17 @@ class Terminal:
         body = json.loads(out)
         assert body["exit_code"] == code
         return body
+
+    def ready(self, **env: str) -> dict:
+        """Status can answer before the models have finished loading."""
+        until = time.monotonic() + 20
+        status = self.ask("status", **env)
+        while status["exit_code"] == NOT_READY:
+            assert not status["index"]["complete"] and time.monotonic() < until, status
+            time.sleep(0.05)
+            status = self.ask("status", **env)
+        assert status["exit_code"] == 0 and status["index"]["complete"], status
+        return status
 
     def service(self) -> int | None:
         """The process that answers for this folder."""
@@ -151,6 +164,7 @@ def test_two_calls_at_once_get_the_same_answer(shared):
 
 
 def test_two_calls_that_both_have_to_start_the_service(shared):
+    shared.ready()
     os.kill(shared.service(), signal.SIGTERM)
     shared.wait_until_gone()
     with ThreadPoolExecutor(3) as pool:
@@ -183,6 +197,7 @@ def test_without_unix_sockets_a_secret_is_needed(shared, tmp_path):
     long = tmp_path / ("a long folder name " * 5)
     long.mkdir()
     env = {"JR_AGENT_RUN_DIR": str(long)}
+    shared.ready()
     os.kill(shared.service(), signal.SIGTERM)
     shared.wait_until_gone()
     assert shared.ask("find", "force majeure", **env)["total"] == 3
@@ -195,11 +210,31 @@ def test_without_unix_sockets_a_secret_is_needed(shared, tmp_path):
     shared.wait_until_gone()
 
 
+@pytest.mark.asyncio
+async def test_startup_does_not_count_as_idle_time(tmp_path, monkeypatch):
+    from app.agent import door
+    from app.services import ServiceContainer
+
+    now = 1.0
+    monkeypatch.setattr(door, "time", SimpleNamespace(monotonic=lambda: now))
+    server = door.Door(Meeting(tmp_path))
+    container = ServiceContainer(base_path=tmp_path)
+    assert container.retrieval_engine.wait_for_models(10)
+    now += 10
+    try:
+        await server.open(container)
+        assert server.idle_for() == 0
+        now += 0.5
+        assert server.idle_for() == 0.5
+    finally:
+        await server.close()
+
+
 def test_the_service_ends_when_nobody_asks(shared):
     if (service := shared.service()) is not None:
         os.kill(service, signal.SIGTERM)
         shared.wait_until_gone()
-    assert shared.run("status", JR_AGENT_IDLE_SECONDS="0.5")[0] == 0
+    shared.ready(JR_AGENT_IDLE_SECONDS="0.5")
     shared.wait_until_gone()
 
 
@@ -304,7 +339,7 @@ def test_a_read_only_folder_without_a_network(shared, tmp_path):
             pytest.skip("this user may write everywhere")
         found = shared.run("find", "force majeure", **offline)[1]
         assert json.loads(found)["results"] == json.loads(before)["results"]  # The same citation ids as well.
-        status = shared.ask("status")
+        status = shared.ready()
         assert status["read_only"] is True and status["index"]["complete"] is True
         assert shared.ask("search", "notice period", "--profile", "words")["results"]
         refused = shared.ask("index", str(shared.folder))

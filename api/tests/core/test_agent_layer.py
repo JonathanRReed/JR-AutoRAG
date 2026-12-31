@@ -8,12 +8,12 @@ import sys
 
 import numpy as np
 import pytest
-from agent_index import agent, Agent, either, folder, LEASE, no_network, shelf_agent  # noqa: F401
+from agent_index import agent, Agent, either, folder, LEASE, mistyped, no_network, shelf_agent  # noqa: F401
 from test_adding_files import Vectors
 from test_screening_enforcement import DIRECTED_TEXT, FLAG_MARKER
 
 from app.agent import citations
-from app.agent.contract import COMMANDS, FOUND, NO_ACCESS, NOT_READY, NOTHING, BAD_INPUT, describe
+from app.agent.contract import COMMANDS, FOUND, NO_ACCESS, NOT_READY, NOTHING, BAD_INPUT, describe, serialize
 from app.agent.fold import Folded
 from app.agent.gate import Gate
 from app.agent.quotes import look_for, nearest, pairs_in
@@ -120,6 +120,37 @@ def test_the_same_question_gives_the_same_bytes_also_after_a_restart(agent, tmp_
     assert agent.raw("find", words="force majeure") == find
 
 
+def test_loading_the_model_does_not_change_a_word_lookup(agent, monkeypatch):  # noqa: F811
+    engine = agent.container.retrieval_engine
+    assert engine.wait_for_models(30)
+    before = agent.raw("find", words="force majeure")
+    words = agent.raw("search", question="force majeure", profile="words")
+    assert json.loads(before[1])["index"]["complete"]
+    monkeypatch.setattr(engine, "loading", lambda: True)
+    monkeypatch.setattr(agent.container.ingest, "unread", lambda: [agent.document("notes.txt").id])
+    assert not agent.ask("status")["index"]["complete"]
+    assert agent.raw("find", words="force majeure") == before
+    assert agent.raw("search", question="force majeure", profile="words") == words
+
+
+def test_find_during_the_first_word_index_build_agrees_with_the_finished_index(agent, monkeypatch):  # noqa: F811
+    import asyncio
+
+    engine = agent.container.retrieval_engine
+    assert engine.wait_for_models(30)
+    expected = agent.raw("find", words="force majeure")
+    monkeypatch.setattr(engine, "loading", lambda: True)
+    monkeypatch.setattr(engine, "_loader_building", True)
+    monkeypatch.setattr(engine, "_index_building", True)
+
+    def finish_build(line):
+        engine._index_building = engine._loader_building = False
+        return True
+
+    answer = asyncio.run(agent.layer.answer("find", {"words": "force majeure"}, None, finish_build))
+    assert answer == expected
+
+
 def test_nothing_good_enough_is_said_and_counted(either):  # noqa: F811
     body = search(either, "zebra quantum chromodynamics garden")
     assert (body["exit_code"], body["evidence"]["label"], body["results"]) == (NOTHING, "none", [])
@@ -159,8 +190,10 @@ def test_one_passage_per_document(either, tmp_path):  # noqa: F811
 def test_limits_and_the_cursor(agent, tmp_path):  # noqa: F811
     many = tmp_path / "many"
     many.mkdir()
+    # Even with a short path the quote must put a hit above the minimum budget of 100 tokens.
+    rule = "The harbour crane stops in a storm. The operator checks the wind speed before each lift and records it in the log."
     for number in range(7):
-        (many / f"rule {number}.txt").write_text(f"Rule {number}: the harbour crane stops in a storm.")
+        (many / f"rule {number}.txt").write_text(f"Rule {number}: {rule}")
     agent.ask("index", paths=[str(many)])
     for command, args in (("search", {"question": "harbour crane", "profile": "words"}), ("find", {"words": "harbour crane"})):
         whole = agent.ask(command, **args, results=50, tokens=50_000)["results"]
@@ -171,16 +204,20 @@ def test_limits_and_the_cursor(agent, tmp_path):  # noqa: F811
             if (cursor := body["next_cursor"]) is None:
                 break
         assert pages == whole and len(whole) in (7, 8)  # The second round finds the new file too.
-        short = agent.ask(command, **args, tokens=400)
-        assert 0 < len(short["results"]) < len(whole) and short["next_cursor"]
+        # The absolute path counts towards the limit. Each result costs one token per four bytes, rounded up.
+        first, second = [(len(serialize(hit).encode()) + 3) // 4 for hit in whole[:2]]
+        short = agent.ask(command, **args, tokens=first + second)
+        assert short["results"] == whole[:2] and short["next_cursor"]
         small = agent.ask(command, **args, tokens=100)
         assert small["error"]["code"] == "token_limit_too_small"
         needed = int(small["error"]["example"].split()[-1])
+        assert needed == first
+        assert agent.ask(command, **args, tokens=needed - 1)["error"]["code"] == "token_limit_too_small"
         assert len(agent.ask(command, **args, tokens=needed)["results"]) == 1
         cursor = short["next_cursor"]
         other = agent.ask(command, **{**args, next(iter(args)): "harbour"}, cursor=cursor)
         assert other["error"]["code"] == "cursor_of_another_search"
-        (many / "new.txt").write_text(f"The harbour crane is new for {command}.")
+        (many / "new.txt").write_text(f"New for {command}: {rule}")
         agent.ask("index", paths=[str(many)])
         assert agent.ask(command, **args, cursor=cursor)["error"]["code"] == "cursor_expired"
 
@@ -317,8 +354,9 @@ def test_verify_one_quote(agent):  # noqa: F811
     assert check["nearest"]["text"] == "a notice period of three months"
     assert check["nearest"]["differences"] == [{"yours": "six", "original": "three"}]
     assert verify("completely unrelated words here")[1]["nearest"] is None
-    assert verify("x", hit["citation"][:-1] + "z")[1]["status"] == "bad_citation"
-    foreign = citations.Citation("0000", *citations.parse(hit["citation"])[1:])
+    assert verify("x", mistyped(hit["citation"]))[1]["status"] == "bad_citation"
+    current = citations.parse(hit["citation"])
+    foreign = current._replace(index="0000" if current.index != "0000" else "0001")
     assert verify("x", str(foreign))[1]["status"] == "other_index"
 
 
@@ -537,7 +575,9 @@ def test_an_empty_index_and_a_file_that_waits(tmp_path, no_network, monkeypatch)
         one.container.document_store.add("late", "The late file has words.", {"processing_status": "processing"})
         status = one.ask("status")
         assert status["index"]["complete"] is False and [d["title"] for d in status["waiting"]] == ["late"]
-        assert one.ask("find", words="late file")["total"] == 1  # Found before it is indexed.
+        found = one.ask("find", words="late file")
+        assert found["total"] == 1  # Found before it is indexed.
+        assert found["index"]["complete"] is False and found["index"]["waiting"] == 1
         one.container.document_store.add("broken", "x", {"processing_status": "error"})
         assert [d["title"] for d in one.ask("status")["failed"]] == ["broken"]
     finally:

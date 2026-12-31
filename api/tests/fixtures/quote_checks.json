@@ -391,7 +391,7 @@
 ["inch", true, "A 5\" pipe and \"notice period of three months\" [<A>]"],
 ["scare quotes", true, "The so-called \"exit right\": \"notice period of three months\" [<A>]"],
 ["escaped marks", true, "\\\"notice period of three months\\\" [<A>]"],
-["typo id", false, "\"notice period of three months\" [<SHORT>z]"],
+["typo id", false, "\"notice period of three months\" [<TYPO>]"],
 ["id cut short", false, "\"notice period of three months\" [<HEAD>]"],
 ["no id", false, "\"notice period of three months\""],
 ["empty", false, "Nothing here."],

@@ -7,7 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
-from agent_index import agent, folder, no_network, shelf_agent  # noqa: F401
+from agent_index import agent, folder, mistyped, no_network, shelf_agent  # noqa: F401
 from scanned_files import reader, write_scan  # noqa: F401
 from test_pdf_pages import pdf
 from test_scan_reader import TEXT, tesseract  # noqa: F401
@@ -61,7 +61,7 @@ def test_no_answer_with_a_false_quote_is_all_found(either, cite_whole):
     lease = cite_whole["lease"]
     one = either.ask("find", words="notice period of three months", document=f"lease{either.ending}")["results"][0]["citation"]
     places = {
-        "A": one, "SHORT": one[:-1], "HEAD": one.split("-")[0], "W": lease,
+        "A": one, "TYPO": mistyped(one), "HEAD": one.split("-")[0], "W": lease,
         "B": either.ask("find", words="bear all other costs", document=f"lease{either.ending}")["results"][0]["citation"],
         "C": either.ask("find", words="within 30 days", document=f"services{either.ending}")["results"][0]["citation"],
         "FOOTNOTE": either.ask("cite", citation=one, style="footnote")["line"],
