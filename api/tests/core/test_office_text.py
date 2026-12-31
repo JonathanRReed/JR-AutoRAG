@@ -2428,6 +2428,54 @@ def test_a_cover_can_start_with_a_prominent_title_in_an_ordinary_box():
     assert extract_pptx_text(_office_bytes(deck))[0].splitlines() == ["Slide 1", "Annual report", "London", "March"]
 
 
+@pytest.mark.parametrize("turn, order", [
+    ({}, ["Upper", "Lower"]),
+    ({"rot": "10800000"}, ["Lower", "Upper"]),
+    ({"flipV": "1"}, ["Lower", "Upper"]),
+    ({"rot": "unreadable"}, ["Lower", "Upper"]),
+])
+@pytest.mark.parametrize("inside", [False, True])
+def test_slide_keeps_the_stored_order_in_a_turned_group(turn, order, inside):
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    prs = Presentation()
+    outer = prs.slides.add_slide(prs.slide_layouts[6]).shapes.add_group_shape()
+    group = outer.shapes.add_group_shape() if inside else outer
+    # The box with the larger distance from the top is stored first.
+    for label, y in (("Lower", 3), ("Upper", 1)):
+        group.shapes.add_textbox(Inches(1), Inches(y), Inches(2), Inches(.5)).text = label
+    for name, value in turn.items():
+        outer._element.xfrm.set(name, value)
+    text, _ = office_text.extract_pptx_text(_office_bytes(prs))
+    assert [line for line in text.splitlines() if line in ("Upper", "Lower")] == order
+
+
+@pytest.mark.parametrize("rows, expected", [
+    # The second row starts one column later, so its merged cell belongs to the column on the right.
+    ([(0, ["Left", "+Right"]), (1, ["^"])], ["Left | Right", "Right"]),
+    ([(1, ["+Right"]), (0, ["Below", "^"])], ["Right", "Below | Right"]),
+    ([(2, ["Far"]), (0, ["^", "Middle"])], ["Far", "Middle"]),
+    ([(0, ["Left", "+Right"]), ("99999", ["^", "Next"])], ["Left | Right", "Left | Next"]),
+])
+def test_word_merged_cells_belong_to_the_column_above(rows, expected):
+    import docx
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+
+    merges = {"+": '<w:tcPr><w:vMerge w:val="restart"/></w:tcPr>', "^": "<w:tcPr><w:vMerge/></w:tcPr>"}
+    xml = "".join(
+        f'<w:tr><w:trPr><w:gridBefore w:val="{before}"/></w:trPr>' + "".join(
+            f'<w:tc>{merges.get(cell[0], "")}<w:p><w:r><w:t>{cell.strip("+^")}</w:t></w:r></w:p></w:tc>' for cell in cells) + "</w:tr>"
+        for before, cells in rows)
+    doc = docx.Document()
+    doc.element.body.insert(0, parse_xml(f'<w:tbl {nsdecls("w")}>{xml}</w:tbl>'))
+    data = _office_bytes(doc)
+    for mod in (docx, None):
+        lines = office_text.extract_docx_text(data, mod).splitlines()
+        assert [line.strip(" |") for line in lines] == expected
+
+
 def test_slide_breaks_match_in_the_library_and_on_a_shelf(tmp_path):
     from app.shelves import reading
 

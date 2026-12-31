@@ -488,6 +488,13 @@ def _word_children(parent: Any) -> Iterator[Any]:
             stack.pop()
 
 
+def _grid_columns(node: Any, least: int) -> int:
+    """The number of table columns a Word setting gives, or ``least`` if it is missing or makes no sense."""
+    value = node.get(_W + "val", "") if node is not None else ""
+    count = int(value) if value.isdecimal() and len(value) <= 5 else least
+    return count if least <= count <= 32_767 else least
+
+
 class _WordText:
     def __init__(self, *, previous: bool = False) -> None:
         self.previous = previous
@@ -545,21 +552,21 @@ class _WordText:
         if depth >= _MAX_NESTED_ROWS:
             raise UnsafeArchiveError("Word tables are nested too deeply to read.")
         previous: list[str] = []
+        previous_start = 0
         for row in table if self.previous else _word_children(table):
             if row.tag != _W + "tr" or row.find(_W + "trPr/" + _W + "del") is not None:
                 continue
             cells: list[str] = []
+            # A row can start further to the right. Merged cells still belong to the column above them.
+            start = _grid_columns(row.find(_W + "trPr/" + _W + "gridBefore"), 0)
             for cell in row if self.previous else _word_children(row):
                 if cell.tag != _W + "tc":
                     continue
-                span = cell.find(_W + "tcPr/" + _W + "gridSpan")
-                value = span.get(_W + "val", "") if span is not None else ""
-                width = int(value) if value.isdecimal() and len(value) <= 5 else 1
-                if not 1 <= width <= 32_767:
-                    width = 1
+                width = _grid_columns(cell.find(_W + "tcPr/" + _W + "gridSpan"), 1)
+                above = start + len(cells) - previous_start
                 merge = cell.find(_W + "tcPr/" + _W + "vMerge")
-                if merge is not None and merge.get(_W + "val", "continue") == "continue" and len(cells) < len(previous):
-                    text = previous[len(cells)]
+                if merge is not None and merge.get(_W + "val", "continue") == "continue" and 0 <= above < len(previous):
+                    text = previous[above]
                     self._count(len(text))
                 else:
                     text = self.blocks(cell, depth + 1).strip()
@@ -567,7 +574,7 @@ class _WordText:
                     raise UnsafeArchiveError("Word table cell has too much text to read.")
                 self._count((width - 1) * len(text) + 3 * (width if cells else width - 1))
                 cells.extend([text] * width)
-            previous = cells
+            previous, previous_start = cells, start
             if (line := " | ".join(cells)).strip(" |"):
                 yield line
 
@@ -870,6 +877,15 @@ def _cover_heading(spans: list[tuple[Any, int, int]]) -> bool:
     return others > 0 and size(spans[0][0]) >= 1.5 * others
 
 
+def _is_turned(group: Any) -> bool:
+    """Whether a group is rotated or mirrored, or says so in a way that can't be read."""
+    try:
+        frame = group._element.xfrm
+        return frame is not None and bool(frame.rot or frame.flipH or frame.flipV)
+    except (AttributeError, TypeError, ValueError):
+        return True
+
+
 def _order_slide_lines(
     lines: list[str], spans: list[tuple[Any, int, int]], layouts: dict[tuple[Any, int], Any], *, cover: bool,
 ) -> None:
@@ -1024,9 +1040,9 @@ def extract_pptx_text(
                             original.append(taken)
 
                 group_capped = False
-                stack = [(iter(shapes), [], None, 0)]
+                stack = [(iter(shapes), [], None, 0, False)]
                 while stack and not budget.exhausted:
-                    children, spans, group, first = stack[-1]
+                    children, spans, group, first, turned = stack[-1]
                     for shape in children:
                         if budget.exhausted:
                             break
@@ -1038,7 +1054,7 @@ def extract_pptx_text(
                             if len(stack) > MAX_PPTX_GROUP_DEPTH:
                                 group_capped = True
                                 continue
-                            stack.append((iter(shape.shapes), [], shape, len(body_lines)))
+                            stack.append((iter(shape.shapes), [], shape, len(body_lines), turned or _is_turned(shape)))
                             break
                         if getattr(shape, "has_chart", False):
                             shape_chart_count += 1
@@ -1069,7 +1085,9 @@ def extract_pptx_text(
                             spans.append((shape, start, len(body_lines)))
                     else:
                         stack.pop()
-                        _order_slide_lines(body_lines, spans, layouts, cover=not stack and slide_idx == 1 and title_shape is None)
+                        # The places in a turned or mirrored group are not the places on the slide.
+                        if not turned:
+                            _order_slide_lines(body_lines, spans, layouts, cover=not stack and slide_idx == 1 and title_shape is None)
                         if stack and len(body_lines) > first:
                             stack[-1][1].append((group, first, len(body_lines)))
                 if newer_shapes := _has_text_in_newer_shapes(slide._element):
