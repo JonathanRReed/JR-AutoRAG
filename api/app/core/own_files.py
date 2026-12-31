@@ -266,7 +266,8 @@ def not_deleted(container: Any) -> dict[str, str]:
     left = []
     if away := [name for name in FOLDERS if is_away(data_dir / name)]:
         left.append(f"The app's own files in {' and '.join(away)} couldn't be removed because that disk isn't connected; "
-                    "the app removes them the next time it starts with the disk.")
+                    "the app removes those in its list the next time it starts with the disk. "
+                    "Files of earlier versions are not in the list and can stay there, so look there yourself.")
     if marked := [name for name in FOLDERS if name not in away and OwnList(data_dir / name).names("-")]:
         left.append(f"Some of the app's own files in {' and '.join(marked)} couldn't be removed; the app tries again the next time it starts.")
     if logs := get_decision_logger().what_stays():

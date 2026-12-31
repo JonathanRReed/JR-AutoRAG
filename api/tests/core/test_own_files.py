@@ -346,7 +346,8 @@ def test_what_is_on_a_disk_that_is_away_goes_at_the_next_start_with_it(tmp_path,
         reply = client.delete(f"/documents/{doc_id}" if what == "one" else "/documents")
         assert reply.status_code == 200 and not container.document_store.list()
         assert reply.json() == {"message": "The app's own files in artifacts and extractions and indexes and rag_training_logs couldn't be removed "
-                                           "because that disk isn't connected; the app removes them the next time it starts with the disk."}
+                                           "because that disk isn't connected; the app removes those in its list the next time it starts with the disk. "
+                                           "Files of earlier versions are not in the list and can stay there, so look there yourself."}
         assert len(_files(away)) == 10
     away.rename(shared)
     with _installation(tmp_path / "a", shared):
