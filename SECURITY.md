@@ -635,7 +635,7 @@ A query that was running when the delete landed records its trace with the answe
 
 **What the training logs hold:** the question, scores, lengths and the gate's reasoning line. With redaction on, which is the default, that is all. With redaction off, the retrieval entries also hold the query that was searched and up to five terms of the question that no chunk covered. A searched query can be a rewritten one. With HyDE on it starts as a passage a model wrote from the question. After a retrieval round it can be the question plus two words taken from the retrieved chunks, two more each round, or one line the evaluator model wrote after reading the retrieved passages, and that line can repeat their words. So with redaction off a training log can carry a line of document text. No chunk is logged whole.
 
-**Evaluation reports** are never rewritten or removed by a document delete or by age. Each carries a `report_sha256` and may have been handed to a client as evidence. Since version 0.3.2 `DELETE /evaluation/runs/{run_id}` removes a run's entry and its report file and writes an audit entry. It needs admin scope.
+**Evaluation reports** are never rewritten or removed by a document delete or by age. Each carries a `report_sha256` and may have been handed to a client as evidence. Where the document view masks personal data, a report that holds any is given out masked, with `"masked": true` and a digest of its own. Since version 0.3.2 `DELETE /evaluation/runs/{run_id}` removes a run's entry and its report file and writes an audit entry. It needs admin scope.
 
 **Limits:**
 

@@ -446,6 +446,23 @@ describe("DocumentReaderDrawer passages", () => {
   });
 });
 
+describe("DocumentReaderDrawer preview", () => {
+  test("is loaded again when what the server shows of the document changes", async () => {
+    const doc = { id: "doc-1", title: "Handbook", text: "Call 214-555-0142.", metadata: { sender: "Ann" }, content_sha256: "a", chunk_count: 1 };
+    const show = (document: object) =>
+      act(async () => root!.render(createElement(DocumentReaderDrawer, { document: document as never, baseUrl: API, onClose: () => {}, onAskAboutDocument: () => {} })));
+    const loads = () => calls.filter(call => call.path.endsWith("/preview")).length;
+    await mount(createElement("div"));
+    await show(doc);
+    await show({ ...doc, metadata: { ...doc.metadata } });
+    expect(loads()).toBe(1);
+    await show({ ...doc, text: "Call ████████████." });
+    expect(loads()).toBe(2);
+    await show({ ...doc, text: "Call ████████████.", metadata: { sender: "███" } });
+    expect(loads()).toBe(3);
+  });
+});
+
 describe("T10-V1: DocumentReaderDrawer preview timeout", () => {
   test("preview timeout stops the loading spinner and says the server may still be working", async () => {
     const doc = { id: "doc-1", title: "Handbook", text: "Document body text.", metadata: {}, chunk_count: 1 };

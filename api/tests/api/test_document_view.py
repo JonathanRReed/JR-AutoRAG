@@ -304,6 +304,26 @@ def test_a_hash_of_the_stored_text_goes_only_to_who_may_verify(server) -> None:
         server.container.document_store.delete(ident)
 
 
+def test_a_masked_report_has_a_digest_of_its_own(server, monkeypatch) -> None:
+    from app.core.golden_eval import report_digest
+    from app.routers import evaluation
+
+    kept = {"run_id": "run", "note": f"Ask {EMAIL}", "report_path": "/reports/run.json"}
+    kept["report_sha256"] = report_digest(kept)
+    plain = {"run_id": "run", "note": "Ask her", "report_sha256": "a" * 64}
+    for report, masked in ((kept, True), (plain, False)):
+        monkeypatch.setattr(evaluation, "get_eval_run_store", lambda report=report: SimpleNamespace(get_report=lambda run_id: dict(report)))
+        given = server.client.get("/evaluation/runs/run/report", headers=GUEST)
+        if given.status_code == 403:
+            given = server.client.get("/evaluation/runs/run/report", headers=OWNER)
+        given = given.json()
+        if not masked:
+            assert given == plain
+            continue
+        assert given["note"] == "Ask " + "█" * len(EMAIL) and given["masked"] is True
+        assert given["report_sha256"] == report_digest(given) != kept["report_sha256"]
+
+
 def test_places_stay_right_in_a_masked_text(server) -> None:
     row = _paper(server.client, GUEST)
     assert len(row["text"]) == len(TEXT)

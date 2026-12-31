@@ -18,6 +18,7 @@ from ..core.golden_eval import (
     GoldenSetEvaluator,
     GoldenSetStore,
     GoldenTestCase,
+    report_digest,
 )
 from ..core.eval_gates import EvalThresholds, GatedEvaluator, install_builtin_datasets
 from ..schemas.evaluation import (
@@ -286,7 +287,12 @@ async def get_eval_run_report(run_id: str, request: Request, container: ServiceC
     if report is None:
         raise HTTPException(status_code=404, detail=f"Evaluation report '{run_id}' not found")
     audit_trail.record(request, AuditAction.EXPORT, {"kind": "evaluation_report", "run_id": run_id})
-    return names_shown(container, report)
+    shown = names_shown(container, report)
+    if shown == report:
+        return report
+    # Its own digest, because that of the stored report doesn't fit the masked one.
+    shown = {**shown, "masked": True}
+    return {**shown, "report_sha256": report_digest(shown)}
 
 
 @router.delete("/runs/{run_id}", status_code=204)

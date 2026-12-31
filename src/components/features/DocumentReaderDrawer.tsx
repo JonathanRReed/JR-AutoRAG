@@ -68,8 +68,11 @@ export function DocumentReaderDrawer({
 
     const isOpen = doc !== null;
     const docId = doc?.id ?? null;
-    // The hash can be empty. The version changes with the text too.
-    const docDigest = doc?.content_sha256 || doc?.citation_version || "";
+    // The preview is loaded again when the document changes, and when the server starts or stops masking what it shows of it.
+    const shownVersion = useMemo(
+        () => (doc ? JSON.stringify([doc.content_sha256, doc.citation_version, doc.title, doc.text, doc.metadata]) : ""),
+        [doc],
+    );
 
     const cited = useMemo(
         () => (doc && citedPlace ? splitAtPlace(doc.text, doc.citation_version, citedPlace) : null),
@@ -141,7 +144,7 @@ export function DocumentReaderDrawer({
         return () => {
             operation.abort();
         };
-    }, [docId, docDigest, baseUrl, apiKey, requests]);
+    }, [docId, shownVersion, baseUrl, apiKey, requests]);
 
     // Capture-phase Escape close and Tab focus trap.
     useEffect(() => {

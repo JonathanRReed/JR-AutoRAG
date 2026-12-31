@@ -277,6 +277,12 @@ class GoldenSetStore:
         return False
 
 
+def report_digest(payload: dict[str, Any]) -> str:
+    """The digest of a report, counted with its own field empty."""
+    encoded = json.dumps({**payload, "report_sha256": ""}, indent=2, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 class EvalRunStore:
     """Persistent storage for evaluation runs."""
 
@@ -306,10 +312,7 @@ class EvalRunStore:
         self._report_dir.mkdir(parents=True, exist_ok=True)
         report_path = self._report_dir / f"{result.run_id}.json"
         result.report_path = str(report_path)
-        result.report_sha256 = ""
-        unsigned_payload = result.to_dict()
-        encoded = json.dumps(unsigned_payload, indent=2, sort_keys=True, default=str).encode("utf-8")
-        result.report_sha256 = hashlib.sha256(encoded).hexdigest()
+        result.report_sha256 = report_digest(result.to_dict())
         report_path.write_text(
             json.dumps(result.to_dict(), indent=2, sort_keys=True, default=str),
             encoding="utf-8",
