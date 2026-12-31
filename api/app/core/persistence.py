@@ -104,8 +104,8 @@ def read_saved_json(path: Path, check: Callable[[Any], dict[str, Any]]) -> dict[
         return None
 
 
-def _atomic_save_npy(path: Path, array: np.ndarray) -> None:
-    """Atomically save a NumPy .npy array via a temp file in the same directory."""
+def _atomic_save_npy(path: Path, array: np.ndarray, whole: Callable[[Path], None] | None = None) -> None:
+    """Atomically save a NumPy .npy array via a temp file in the same directory. ``whole`` gets that file before it takes its place."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
@@ -113,6 +113,8 @@ def _atomic_save_npy(path: Path, array: np.ndarray) -> None:
             np.save(handle, array, allow_pickle=False)
             handle.flush()
             os.fsync(handle.fileno())
+        if whole is not None:
+            whole(Path(tmp_path))
         os.replace(tmp_path, path)
     except BaseException:
         Path(tmp_path).unlink(missing_ok=True)
@@ -1029,7 +1031,8 @@ class IndexPersistence:
         self._base_path = Path(base_path) if base_path is not None else data_path("indexes")
         self._base_path.mkdir(parents=True, exist_ok=True)
         self._own = OwnList(self._base_path)
-        for name in {name.removesuffix("_metadata.json").removesuffix("_graph").removesuffix("_trees") for name in self._own.names("-")}:
+        part = re.compile(r"(.+?)(?:_embeddings\.npy|_chunks\.json|(?:_graph|_trees)?(?:_metadata)?\.json)")
+        for name in {found[1] for name in self._own.names("-") if (found := part.fullmatch(name))}:
             try:
                 self.delete_index(name, marked=True)  # Its disk was away when it should have gone.
             except OSError as exc:
@@ -1070,14 +1073,17 @@ class IndexPersistence:
             except OSError as exc:
                 logger.warning("Could not delete the old index file %s: %s", path, exc)
 
-    def _write_metadata(self, name: str, text: str) -> None:
-        """Each part of an index has such a file, with the time it was saved. In a linked folder it tells whose the part is."""
-        path = self._metadata_path(name)
-        if is_linked(self._base_path):
-            self._own.note(path.name, text.encode())
-        _atomic_write_text(path, text)
-        if is_linked(self._base_path):
-            self._own.written(path.name, text.encode())
+    def _save(self, path: Path, content: str | np.ndarray) -> None:
+        """In a linked folder, the list says whose each file is, also when the files after it are never written."""
+        linked = is_linked(self._base_path)
+        if isinstance(content, np.ndarray):
+            _atomic_save_npy(path, content, (lambda copy: self._own.note(path.name, copy)) if linked else None)
+        else:
+            if linked:
+                self._own.note(path.name, content.replace("\n", os.linesep).encode())
+            _atomic_write_text(path, content)
+        if linked:
+            self._own.written(path.name)
 
     def take_over(self, index_name: str, corpus_version: str) -> None:
         """An index that was loaded fits the documents stored here, so its files are this installation's."""
@@ -1146,9 +1152,9 @@ class IndexPersistence:
         metadata_json = encode_json(metadata.to_dict())
 
         embeddings_path = self._embeddings_path(index_name)
-        _atomic_save_npy(embeddings_path, embeddings)
-        _atomic_write_text(self._chunks_path(index_name), chunks_json)
-        self._write_metadata(index_name, metadata_json)
+        self._save(embeddings_path, embeddings)
+        self._save(self._chunks_path(index_name), chunks_json)
+        self._save(self._metadata_path(index_name), metadata_json)
         self.remove_legacy_sparse_files(index_name)
         return embeddings_path
 
@@ -1173,9 +1179,9 @@ class IndexPersistence:
         }
         validate_json(data)
         path = self._embeddings_path(index_name)
-        _atomic_save_npy(path, embeddings)
-        _atomic_write_text(self._chunks_path(index_name), json.dumps(data, allow_nan=False, separators=(",", ":")))
-        self._write_metadata(index_name, encode_json(metadata.to_dict()))
+        self._save(path, embeddings)
+        self._save(self._chunks_path(index_name), json.dumps(data, allow_nan=False, separators=(",", ":")))
+        self._save(self._metadata_path(index_name), encode_json(metadata.to_dict()))
         # Earlier versions kept the words of every passage here. Nothing updates them now, so they would outlive a document.
         self.remove_legacy_sparse_files(index_name)
         return path
@@ -1258,7 +1264,7 @@ class IndexPersistence:
             self._metadata_path(f"{index_name}_trees"): [self._base_path / f"{index_name}_trees.json"],
         }
         if is_away(self._base_path):
-            self._own.mark(path.name for path in parts)
+            self._own.mark(path.name for metadata, files in parts.items() for path in (metadata, *files))
             return
         linked, first, stays = is_linked(self._base_path), None, []
 
@@ -1276,23 +1282,30 @@ class IndexPersistence:
             first = first or failed
             return failed is None
 
-        for metadata, files in parts.items():
+        def ours(path: Path) -> bool:
             try:
-                ours = not linked or self._own.holds(metadata, "-" if marked else "+-", strict=True)
+                return not linked or self._own.holds(path, "-" if marked else "+-", strict=True)
             except OSError as exc:  # A later start tries again. This one goes on, because a new index takes the place of these files.
-                ours = False
-                self._own.mark([metadata.name], type(exc).__name__)
-            if not ours:
-                stays += [path for path in (metadata, *files) if os.path.lexists(path)]
-            elif delete(files) or not linked:  # Without the metadata nobody could tell whose the rest is.
+                self._own.mark([path.name], type(exc).__name__)
+                return False
+
+        noted = self._own.names()
+        for metadata, files in parts.items():
+            whole = ours(metadata)
+            # An earlier version kept no list. Then only the metadata tells whose the other files are.
+            mine = [path for path in files if whole and path.name not in noted or ours(path)]
+            stays += [path for path in files if path not in mine and os.path.lexists(path)]
+            if delete(mine) and whole or not linked:
                 delete([metadata])
+            elif os.path.lexists(metadata):
+                stays.append(metadata)
         # A save that was killed leaves its half-written file.
         for path in self._base_path.glob(f".{index_name}_*.tmp"):
             if linked or not half_written_index_file(index_name).fullmatch(path.name):
                 stays.append(path)
             else:
                 delete([path])
-        self._own.drop(path.name for path in parts if not os.path.lexists(path))
+        self._own.drop(path.name for metadata, files in parts.items() for path in (metadata, *files) if not os.path.lexists(path))
         say_what_stays(self._base_path, (path.name for path in stays))
         if first is not None:
             raise first
@@ -1313,8 +1326,8 @@ class IndexPersistence:
             validate_trees(data)
         metadata_json = encode_json(metadata.to_dict())
         path = self._base_path / f"{index_name}_{kind}.json"
-        _atomic_write_text(path, data_json)
-        self._write_metadata(f"{index_name}_{kind}", metadata_json)
+        self._save(path, data_json)
+        self._save(self._metadata_path(f"{index_name}_{kind}"), metadata_json)
         return path
 
     def _load_structured_index(

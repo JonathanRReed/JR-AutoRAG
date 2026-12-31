@@ -15,6 +15,7 @@ This data can be used to fine-tune:
 from __future__ import annotations
 
 import json
+import os
 import threading
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -23,6 +24,7 @@ from typing import Any
 
 from .own_files import OwnList, is_away, is_linked, plain_file, say_what_stays
 from .paths import bind_to_data_dir, data_path, is_stale
+from .persistence import _atomic_write_text
 
 
 @dataclass
@@ -343,11 +345,14 @@ class RAGDecisionLogger:
         """Write logs to JSONL file."""
         with self._lock, self._own.alone():
             filepath = self._free_place(self.log_dir / filename)
-            text = "".join(json.dumps(asdict(log)) + "\n" for log in logs).encode()
-            before = filepath.read_bytes() if filepath.exists() else b""
+            text = "".join(json.dumps(asdict(log)) + "\n" for log in logs)
+            before = filepath.read_text(encoding="utf-8") if filepath.exists() else ""
             if not before or self._own.holds(filepath):
-                self._own.note(filepath.name, before + text)
-            with open(filepath, "ab") as f:
+                self._own.note(filepath.name, (before + text).replace("\n", os.linesep).encode())
+            if is_linked(self.log_dir):  # Whole or not at all, because half a log would be in no list.
+                _atomic_write_text(filepath, before + text)
+                return
+            with open(filepath, "a", encoding="utf-8") as f:
                 f.write(text)
 
     def _free_place(self, path: Path) -> Path:

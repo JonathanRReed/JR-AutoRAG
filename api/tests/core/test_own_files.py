@@ -394,14 +394,9 @@ def test_a_strangers_big_file_is_not_read(tmp_path, monkeypatch, linked) -> None
     assert all(len(list(folder.iterdir())) == 3 for folder in folders.values())
 
 
-@pytest.mark.parametrize("linked", [False, True])
-def test_a_facts_file_that_was_not_written_whole_leaves_nothing(tmp_path, monkeypatch, linked) -> None:
-    folder = tmp_path / "data" / "extractions"
-    folder.parent.mkdir()
-    (tmp_path / "shared").mkdir()
-    folder.symlink_to(tmp_path / "shared", target_is_directory=True) if linked else folder.mkdir()
-    facts = LangExtractEnricher(data_dir=tmp_path / "data")
-
+@contextmanager
+def _full_disk(monkeypatch):
+    """Only the list of own files, which is on another disk, can still be written."""
     class Full:
         def __init__(self, file) -> None:
             self.file = file
@@ -419,8 +414,19 @@ def test_a_facts_file_that_was_not_written_whole_leaves_nothing(tmp_path, monkey
     with monkeypatch.context() as patch:
         fdopen = os.fdopen
         patch.setattr(os, "fdopen", lambda fd, mode="r", *args, **kwargs: fdopen(fd, mode) if mode == "ab" else Full(fdopen(fd, mode)))
-        with pytest.raises(OSError):
-            facts.persist_artifact(GONE, FACTS)
+        yield
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_facts_file_that_was_not_written_whole_leaves_nothing(tmp_path, monkeypatch, linked) -> None:
+    folder = tmp_path / "data" / "extractions"
+    folder.parent.mkdir()
+    (tmp_path / "shared").mkdir()
+    folder.symlink_to(tmp_path / "shared", target_is_directory=True) if linked else folder.mkdir()
+    facts = LangExtractEnricher(data_dir=tmp_path / "data")
+
+    with _full_disk(monkeypatch), pytest.raises(OSError):
+        facts.persist_artifact(GONE, FACTS)
     assert list(folder.iterdir()) == []
     (folder / f".{GONE}.json.abcdefgh.tmp").write_text("half")
     (folder / f".{GONE}.json.notes.tmp").write_text("")
@@ -450,3 +456,62 @@ def test_another_process_waits_while_the_list_changes(tmp_path, monkeypatch) -> 
         assert own.names() == {"graph_3.json"}
     noting.join()
     assert own.names() == {"graph_3.json", "graph_4.json"}
+
+
+def test_a_log_in_a_linked_folder_survives_a_full_disk(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(RAGDecisionLogger, "flush", _flush_at(iter([0] * 2)))
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "rag_training_logs").symlink_to(tmp_path / "shared", target_is_directory=True)
+    logs = RAGDecisionLogger(tmp_path / "rag_training_logs")
+    logs.log_gate_decision("first", "retrieve", 1.0, "first")
+    logs.flush()
+    logs.log_gate_decision("second", "retrieve", 1.0, "second")
+    with _full_disk(monkeypatch), pytest.raises(OSError):
+        logs.flush()
+    assert [path.read_text().count("first") for path in (tmp_path / "shared").iterdir()] == [2]
+    assert logs.clear() == 1
+    assert list((tmp_path / "shared").iterdir()) == []
+
+
+@pytest.mark.parametrize("away", [False, True])
+@pytest.mark.parametrize("part", ["embeddings", "chunks", "graph"])
+def test_an_index_whose_save_was_cut_short_goes_from_a_linked_folder(tmp_path, monkeypatch, part, away) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (tmp_path / "indexes").symlink_to(shared, target_is_directory=True)
+    index = IndexPersistence(tmp_path / "indexes")
+    saved = IndexMetadata(corpus_version="1", config_hash="c", chunk_count=1, created_at=1.0)
+    save = IndexPersistence._save
+
+    def until_part(self, path, content) -> None:
+        save(self, path, content)
+        if part in path.name:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as patch, pytest.raises(OSError):
+        patch.setattr(IndexPersistence, "_save", until_part)
+        if part == "graph":
+            index.save_graph("default", GRAPH, saved)
+        else:
+            index.save_dense_index("default", np.zeros((1, 4), dtype=np.float32), [("a", Chunk("Alpha", 0, 0, 5))], saved)
+    (shared / "default_trees.json").write_text(json.dumps(TREES))
+    assert len(list(shared.iterdir())) == (3 if part == "chunks" else 2)
+    if away:
+        shared.rename(tmp_path / "away")
+        index.delete_index("default")
+        (tmp_path / "away").rename(shared)
+        IndexPersistence(tmp_path / "indexes")
+    else:
+        index.delete_index("default")
+    assert [path.name for path in shared.iterdir()] == ["default_trees.json"]
+    assert _listed(tmp_path) == []
+
+
+def test_a_part_that_another_installation_has_saved_since_stays(tmp_path) -> None:
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "indexes").symlink_to(tmp_path / "shared", target_is_directory=True)
+    index = IndexPersistence(tmp_path / "indexes")
+    index.save_graph("default", GRAPH, IndexMetadata(corpus_version="1", config_hash="c", chunk_count=1, created_at=1.0))
+    (tmp_path / "shared" / "default_graph.json").write_text("another installation's, whose metadata isn't written yet")
+    index.delete_index("default")
+    assert [path.name for path in (tmp_path / "shared").iterdir()] == ["default_graph.json"]

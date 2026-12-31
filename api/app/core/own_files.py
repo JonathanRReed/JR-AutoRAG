@@ -56,6 +56,13 @@ def say_what_stays(folder: Path, names: Iterable[str]) -> None:
         logger.warning("Not deleted from %s, because this app may not have written it: %s%s", folder, ", ".join(names[:20]), more)
 
 
+def _print(content: bytes | Path) -> str:
+    if isinstance(content, bytes):
+        return hashlib.sha256(content).hexdigest()
+    with open(content, "rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
 class OwnList:
     """What this installation wrote into ``folder``, which lies in the data folder."""
 
@@ -78,8 +85,8 @@ class OwnList:
             finally:
                 self._lock.release()
 
-    def note(self, name: str, content: bytes) -> None:
-        """Call this before the file is written. Without a note, the content decides later."""
+    def note(self, name: str, content: bytes | Path) -> None:
+        """Call this before the file is written, with its content or a whole copy of it. Without a note, the content decides later."""
         with self.alone():
             try:
                 if self._path.is_symlink():
@@ -101,8 +108,7 @@ class OwnList:
         try:
             if not stat.S_ISREG(path.lstat().st_mode):
                 return False
-            with open(path, "rb") as file:
-                return hashlib.file_digest(file, "sha256").hexdigest() in prints
+            return _print(path) in prints
         except FileNotFoundError:
             return False
         except OSError:
@@ -110,10 +116,11 @@ class OwnList:
                 raise
             return False
 
-    def written(self, name: str, content: bytes) -> None:
-        """Call this after a file was replaced: what it held before is forgotten."""
-        new = self._line(name, content)
-        self._change(lambda line, found: line if found[4] != name or line == new else None)
+    def written(self, name: str) -> None:
+        """Call this after a file was replaced: only the last note about it counts."""
+        with self.alone():
+            last = [line for line in self._lines() if (found := self._mine(line)) and found[4] == name][-1:]
+            self._change(lambda line, found: line if found[4] != name or [line] == last else None)
 
     def drop(self, names: Iterable[str]) -> None:
         """These files are gone."""
@@ -126,8 +133,8 @@ class OwnList:
         logger.warning("Files in %s could not be deleted: %s", self._folder, why)
         self._change(lambda line, found: f"-{line[1:]}" if marked is None or found[4] in marked else line)
 
-    def _line(self, name: str, content: bytes) -> str:
-        return f"+{hashlib.sha256(content).hexdigest()} {self._folder.name}/{name}"
+    def _line(self, name: str, content: bytes | Path) -> str:
+        return f"+{_print(content)} {self._folder.name}/{name}"
 
     def _mine(self, line: str) -> re.Match[str] | None:
         found = _LINE.fullmatch(line)
@@ -237,7 +244,7 @@ class OwnFiles:
         for path in self._folder.iterdir() if self._folder.is_dir() else ():
             try:
                 if not self._is_ours(path, noted):
-                    if path.match(similar):
+                    if path.match(similar) or self._half is not None and self._half.fullmatch(path.name):
                         stays.append(path.name)
                     continue
                 path.unlink(missing_ok=True)
