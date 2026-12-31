@@ -15,12 +15,17 @@ from .table_units import _BUDGET, _NUMBER, _unit, table_document
 from .words import words
 
 _STOP = {"the", "in", "on", "is", "of", "and", "how", "what", "which", "was", "for", "a", "to", "at", "by"}
+_ROWS = 6
 _NUMERIC = re.compile(r"(?<!\w)[+−-]?\d+(?:[.,]\d+)*(?!\w)")
 
 
-def _terms(text: str) -> set[str]:
+def _count(text: str) -> Counter[str]:
     # Keep a decimal intact. A partial match on either side of the point is misleading.
-    return set(words(_NUMERIC.sub(" ", text))).union(_NUMERIC.findall(text)) - _STOP
+    return Counter(t for t in (*words(_NUMERIC.sub(" ", text)), *_NUMERIC.findall(text)) if t not in _STOP)
+
+
+def _terms(text: str) -> set[str]:
+    return set(_count(text))
 
 
 @dataclass
@@ -36,8 +41,9 @@ class _Match:
     names: list[set[str]]
 
 
-def _best(matches: list[_Match], counts: Counter, total: int, terms: set[str]) -> list[_Match]:
+def _best(matches: list[_Match], counts: Counter, total: int, question: Counter[str]) -> list[_Match]:
     """Prefer a specific row and column to the same words in a title or section."""
+    terms = set(question)
     weights = {t: 1 + math.log((total + 1) / (count + 1)) for t, count in counts.items()}
 
     def score(m: _Match) -> tuple[float, bool, int, int]:
@@ -48,11 +54,9 @@ def _best(matches: list[_Match], counts: Counter, total: int, terms: set[str]) -
         value += math.fsum(weights[t] for t in m.section - direct)
         return value, bool(m.name & terms), len(m.title), m.row.heading.start - m.row.heading.columns
 
-    if not matches:
-        return []
-    matches.sort(key=score, reverse=True)
-    first = matches[0]
-    best = score(first)
+    def named(m: _Match) -> frozenset[str]:
+        """The words of the names that the question gives in full."""
+        return frozenset().union(*(n for n in m.names if n <= terms))
 
     def in_section(m: _Match) -> bool:
         """The question can name several sections, as in "May 2024 and 2025". A number is enough for "Year 2025"."""
@@ -60,8 +64,15 @@ def _best(matches: list[_Match], counts: Counter, total: int, terms: set[str]) -
         group = {t for t in group if _NUMERIC.fullmatch(t)} or group
         return bool(group) and group <= terms
 
-    tied = [m for m in matches[:5] if score(m)[0] == best[0]]
-    if len(tied) == 5 or len(tied) == 4 and not all(in_section(m) and m.row.heading is first.row.heading for m in tied):
+    if not matches:
+        return []
+    matches.sort(key=score, reverse=True)
+    first = matches[0]
+    best = score(first)
+    tied = [m for m in matches[:_ROWS + 1] if score(m)[0] == best[0]]
+    # Many equal rows are a guess, unless the question names each of them.
+    if len(tied) > 3 and (len(tied) > _ROWS or len({(named(m), m.row.section) for m in tied}) < len(tied)
+                          or not all(named(m) and (in_section(m) or not m.row.section) for m in tied)):
         return []
     # A common numeric key needs something that identifies its table or section.
     if not first.section and first.row.cells[0].isdecimal():
@@ -69,22 +80,34 @@ def _best(matches: list[_Match], counts: Counter, total: int, terms: set[str]) -
         if len(others) >= 3 and not first.title.difference(*(m.title for m in others)):
             return []
     chosen = [first]
-    covered = (first.name & terms) | first.attributes | first.section | first.columns
-    for m in matches[1:]:
-        if m.row.heading is not first.row.heading:
-            continue
+    used = Counter((first.name & terms) | first.attributes | first.section | first.columns)
+
+    def asked(m: _Match) -> bool:
+        """Whether the question names this row too, or the same row in another section."""
+        name = named(m)
         # Both rows must take their name from the first column, or both from a later one.
-        same = bool(m.name & terms) == bool(first.name & terms)
-        asked = [n for n in m.names if same and n <= terms and n - covered]
-        other = in_section(m)
-        again = [c.row.section for c in chosen if (c.name, c.attributes) == (m.name, m.attributes)]
-        if score(m) != best and not (asked and (other or m.section == first.section)
-                                     or other and again and m.row.section not in again):
-            continue
-        chosen.append(m)
-        covered.update(m.name, *asked)
-        if len(chosen) == 4:
-            break
+        if not name or bool(m.name & terms) != bool(first.name & terms):
+            return False
+        sections = [c.row.section for c in chosen if named(c) == name]
+        if sections:
+            return in_section(m) and m.row.section not in sections
+        # "New York and York" says York twice, so it names both.
+        new = any(not used[t] for t in name) or all(question[t] > used[t] for t in name)
+        return new and (in_section(m) or m.section == first.section)
+
+    for here in (True, False):
+        for m in matches[1:]:
+            if len(chosen) == _ROWS:
+                break
+            if here != (m.row.heading is first.row.heading):
+                continue
+            # Another table only adds a row that this one doesn't have.
+            other = here or m.columns == first.columns and first.title <= m.title and named(m) not in map(named, chosen)
+            if here and score(m) == best or other and asked(m):
+                if named(m) not in map(named, chosen):
+                    used.update(named(m))
+                chosen.append(m)
+
     # Sales and revenue tables can hold the same row and column. Unless the question names a word in the
     # title of the first one only, the model has to see them all to choose.
     def place(m: _Match) -> tuple:
@@ -101,7 +124,8 @@ def _best(matches: list[_Match], counts: Counter, total: int, terms: set[str]) -
 def table_evidence(query, chunks, store, screener, scope, tables=None):
     if store is None or not chunks:
         return []
-    terms = _terms(query)
+    question = _count(query)
+    terms = set(question)
     if len(terms) < 2:
         return []
     numbers = {t for t in terms if _NUMERIC.fullmatch(t)}
@@ -160,7 +184,7 @@ def table_evidence(query, chunks, store, screener, scope, tables=None):
                                   names[:1] if key & terms else names[1:]))
 
     results = []
-    for match in _best(matches, counts, total, terms):
+    for match in _best(matches, counts, total, question):
         doc, row = match.doc, match.row
         tables[doc.id].selected[row.start] = row
         head = row.heading

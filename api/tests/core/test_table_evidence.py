@@ -284,6 +284,22 @@ def test_every_requested_section_is_found(a, b):
         assert set(lookup("Homes in May and June of 2024 and 2025?", table)) == {head, "May | 10", "May | 20", "June | 11", "June | 21"}
 
 
+def test_every_row_the_question_names_is_found():
+    head = "Port | Ships"
+    rows = ["Elm | 17", "Fir | 26", "Oak | 30", "Ash | 4"]
+    assert set(lookup("Ships at Elm, Fir, Oak and Ash?", "\n".join([head, *rows]))) == {head, *rows}
+    text = "City | Ferries\nNew York | 78\nYork | 9"
+    assert lookup("Ferries at New York and York?", text) == text.split("\n")
+    assert lookup("Ferries at New York?", text) == text.split("\n")[:2]
+
+
+def test_named_rows_can_stand_in_different_documents():
+    store = {str(i): Document(str(i), f"Ports {i}", f"Port | Ships\n{row}\nYew | 3", {}) for i, row in enumerate(("Elm | 17", "Fir | 26"))}
+    hits = [EvidenceChunk(i, doc.title, doc.text[:12], 1, doc_id=i) for i, doc in store.items()]
+    assert [r.snippet for r in table_evidence("Ships at Elm and Fir?", hits, store, SourceScreener(store), None)] == [
+        "Port | Ships", "Elm | 17", "Port | Ships", "Fir | 26"]
+
+
 def test_the_same_row_of_two_tables_goes_in_unless_the_title_decides():
     text = "\n\n".join(f"{name}\nMonth | Homes | Shops\nYear 2024\nMay | {n} | 8\nJune | 5 | 9\nYear 2025\nMay | {n + 1} | 7\nJune | 4 | 3"
                          for n, name in ((10, "Sales of power to customers (GWh)"), (20, "Revenue from sales of power to customers ($m)")))
