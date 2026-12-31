@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -20,16 +20,19 @@ import pytest
 from fastapi.testclient import TestClient
 from filelock import FileLock, Timeout
 
-from app.core import artifact_builder
+from app.core import artifact_builder, retention
 from app.core.artifact_builder import ArtifactBuilder
+from app.core.audit import AuditAction, get_audit_log
 from app.core.chunking import Chunk
 from app.core.decision_logger import RAGDecisionLogger, get_decision_logger
+from app.core.documents import Document
 from app.core.gatherer import EvidenceChunk
 from app.core.hybrid_retrieval import HybridRetrievalEngine
 from app.core.langextract_enricher import LangExtractEnricher
 from app.core.own_files import LIST, OwnList, finish_deletions
 from app.core.persistence import IndexMetadata, IndexPersistence
 from app.main import app
+from app.routers import ragfuzz_audit
 from app.services import ServiceContainer, get_container
 
 GRAPH = {"entities": {"Harbour": {"name": "Harbour", "type": "location", "description": "", "mentions": ["a-0"]}},
@@ -293,6 +296,29 @@ def test_two_installations_in_one_place_keep_their_own_files(tmp_path, monkeypat
         assert [name for name in left.keys() - others.keys() - notes if not (earlier_version and name.startswith("rag_"))] == []
 
 
+@pytest.mark.parametrize("way", ["one", "all", "demo", "poison", "purge"])
+def test_every_way_to_delete_says_what_stayed(tmp_path, monkeypatch, way) -> None:
+    monkeypatch.setenv("AUTORAG_RAGFUZZ_ENABLED", "true")
+    monkeypatch.delenv("AUTORAG_RAGFUZZ_SECRET", raising=False)
+    monkeypatch.setattr(ragfuzz_audit, "_is_production_env", lambda: False)
+    retention.resume()
+    routes = {"demo": "/onboarding/demo", "poison": "/rag/audit/poison/a", "one": "/documents/a", "all": "/documents"}
+    with _installation(tmp_path / "a", tmp_path / "shared") as (container, client):
+        log = tmp_path / "shared" / "rag_training_logs" / "gate_decisions_20250101_120000.jsonl"
+        log.write_text("{}")
+        store = container.document_store
+        store.upsert(Document("a", "A", "The crane stands on the quay.", {"demo_corpus": "true", "_ragfuzz_poison": "true"}))
+        store._conn.execute("UPDATE documents SET text_stored_at = 1")
+        store._conn.commit()
+        if way == "purge":
+            left = client.post("/retention/purge?dry_run=false").json()["result"]["not_deleted"]
+        else:
+            left = client.delete(routes[way]).json()["message"]
+        assert store.list() == [] and log.exists()
+        assert left.startswith("1 log file with questions stayed in rag_training_logs.")
+        assert left in [entry.details.get("not_deleted") for entry in get_audit_log().query(action=AuditAction.DELETE)]
+
+
 def _flush_at(clock):
     flush = RAGDecisionLogger.flush
 
@@ -388,6 +414,38 @@ def test_a_delete_fails_when_it_cannot_note_what_is_left_on_a_disk_that_is_away(
     away.rename(shared)
     with _installation(tmp_path / "a", shared):
         assert _files(shared) == {}
+
+
+@pytest.mark.parametrize("line_end", ["\n", "\r\n"])
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_facts_file_from_another_kind_of_computer_goes(tmp_path, line_end, linked) -> None:
+    folder = tmp_path / "data" / "extractions"
+    folder.parent.mkdir()
+    (tmp_path / "shared").mkdir()
+    folder.symlink_to(tmp_path / "shared", target_is_directory=True) if linked else folder.mkdir()
+    (folder / f"{GONE}.json").write_bytes(json.dumps(FACTS, indent=2, sort_keys=True).replace("\n", line_end).encode())
+    facts = LangExtractEnricher(data_dir=tmp_path / "data")
+    facts.take_over(lambda: {GONE})
+    facts.delete_artifact(GONE)
+    assert list(folder.iterdir()) == []
+
+
+def test_many_logs_are_checked_against_the_list_read_once(tmp_path, monkeypatch) -> None:
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "rag_training_logs").symlink_to(tmp_path / "shared", target_is_directory=True)
+    logs, lines, read = RAGDecisionLogger(tmp_path / "rag_training_logs"), OwnList._lines, []
+    monkeypatch.setattr(OwnList, "_lines", lambda own: read.append(own) or lines(own))
+
+    def reads(count: int) -> int:
+        for second in range(count):
+            name = f"gate_decisions_20260101_1200{second:02}.jsonl"
+            (tmp_path / "shared" / name).write_text("{}")
+            logs._own.note(name, b"{}")
+        read.clear()
+        assert len(logs.files_before(datetime.now(UTC))) == count and logs.what_stays() is None and logs.clear() == count
+        return len(read)
+
+    assert reads(2) == reads(30)
 
 
 def test_two_installations_that_log_in_the_same_second_take_two_files(tmp_path, monkeypatch) -> None:

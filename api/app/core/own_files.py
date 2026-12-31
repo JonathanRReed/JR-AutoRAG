@@ -138,12 +138,20 @@ class OwnList:
                     raise
                 logger.warning("%s could not be written: %s", self._path, type(error).__name__)
 
-    def names(self, marks: str = "+-") -> set[str]:
-        return {found[4] for line in self._lines() if (found := self._mine(line)) and found[1] in marks}
+    def prints(self, marks: str = "+-") -> dict[str, set[str]]:
+        """The names in the list with their fingerprints. For many files, read this once and give it to ``holds``."""
+        prints: dict[str, set[str]] = {}
+        for line in self._lines():
+            if (found := self._mine(line)) and found[1] in marks:
+                prints.setdefault(found[4], set()).add(found[2])
+        return prints
 
-    def holds(self, path: Path, marks: str = "+-", strict: bool = False) -> bool:
+    def names(self, marks: str = "+-") -> set[str]:
+        return set(self.prints(marks))
+
+    def holds(self, path: Path, marks: str = "+-", strict: bool = False, noted: dict[str, set[str]] | None = None) -> bool:
         """Whether this file still is what this installation wrote. ``strict``: raise if it's there and can't be read."""
-        prints = {found[2] for line in self._lines() if (found := self._mine(line)) and found[4] == path.name and found[1] in marks}
+        prints = (self.prints(marks) if noted is None else noted).get(path.name)
         if not prints:
             return False
         try:
@@ -221,11 +229,12 @@ def finish_deletions(data_dir: Path) -> None:
     """At the start: delete what could not be deleted while its disk was away. ``IndexPersistence`` does it for the index."""
     for folder in (data_dir / name for name in FOLDERS):
         own, done = OwnList(folder), []
+        noted = own.prints("-")
         if folder.is_dir():
             own.remove_half_written()
-        for name in own.names("-") if folder.is_dir() and folder.name != "indexes" else ():
+        for name in noted if folder.is_dir() and folder.name != "indexes" else ():
             try:
-                if own.holds(folder / name, "-", strict=True):
+                if own.holds(folder / name, strict=True, noted=noted):
                     (folder / name).unlink(missing_ok=True)
                 done.append(name)
             except OSError as error:  # The next start tries again.
@@ -233,12 +242,19 @@ def finish_deletions(data_dir: Path) -> None:
         own.drop(done)
 
 
-def what_is_left(data_dir: Path) -> str | None:
-    """One sentence for whoever deleted documents while a disk was away."""
-    if not (away := [name for name in FOLDERS if is_away(data_dir / name)]):
-        return None
-    return (f"The app's own files in {' and '.join(away)} couldn't be removed because that disk isn't connected; "
-            "the app removes them the next time it starts with the disk.")
+def not_deleted(container: Any) -> dict[str, str]:
+    """After documents were deleted: what stayed of the app's files, for the person and for the audit entry. Mostly nothing."""
+    from .decision_logger import get_decision_logger
+
+    if (data_dir := getattr(container, "data_dir", None)) is None:
+        return {}
+    left = []
+    if away := [name for name in FOLDERS if is_away(data_dir / name)]:
+        left.append(f"The app's own files in {' and '.join(away)} couldn't be removed because that disk isn't connected; "
+                    "the app removes them the next time it starts with the disk.")
+    if logs := get_decision_logger().what_stays():
+        left.append(logs)
+    return {"not_deleted": " ".join(left)} if left else {}
 
 
 class OwnFiles:
@@ -253,7 +269,8 @@ class OwnFiles:
     def __init__(self, folder: Path, names: re.Pattern[str], documents: Callable[[str, Any], set[str] | None], atomic: bool = False,
                  readable: re.Pattern[str] | None = None, begins: str = "{") -> None:
         self._folder, self._names, self._documents = folder, names, documents
-        self._readable, self._begins = readable or names, begins.replace("\n", os.linesep).encode()
+        self._readable = readable or names
+        self._begins = (begins.encode(), begins.replace("\n", "\r\n").encode())  # The folder can come from a computer with Windows.
         self._list = OwnList(folder)
         self._half = re.compile(rf"\.(.+){HALF_SAVED}", re.DOTALL) if atomic else None
 
@@ -286,19 +303,19 @@ class OwnFiles:
             return None
         try:
             with open(path, "rb") as file:
-                if file.read(len(self._begins)) != self._begins:
+                if not file.read(len(self._begins[1])).startswith(self._begins):
                     return None
             return self._documents(path.name, json.loads(path.read_bytes()))
         except Exception:  # It can hold anything.
             return None
 
-    def _is_half(self, name: str, noted: set[str]) -> bool:
+    def _is_half(self, name: str, noted: dict[str, set[str]]) -> bool:
         half = self._half.fullmatch(name) if self._half is not None else None
         return half is not None and (self._names.fullmatch(half[1]) is not None or half[1] in noted and self._readable.fullmatch(half[1]) is not None)
 
-    def _is_ours(self, path: Path, noted: set[str]) -> bool:
+    def _is_ours(self, path: Path, noted: dict[str, set[str]]) -> bool:
         if is_linked(self._folder):
-            return path.name in noted and self._list.holds(path, strict=True)
+            return self._list.holds(path, strict=True, noted=noted)
         if not plain_file(path):
             return False
         if self._is_half(path.name, noted):
@@ -310,7 +327,7 @@ class OwnFiles:
         if is_away(self._folder):
             self._list.mark()
             return
-        noted, stays, first = self._list.names(), [], None
+        noted, stays, first = self._list.prints(), [], None
         for path in self._folder.iterdir() if self._folder.is_dir() else ():
             try:
                 if not self._is_ours(path, noted):
@@ -337,7 +354,7 @@ class OwnFiles:
                     half.unlink(missing_ok=True)
                     self._list.drop([half.name])
         if os.path.lexists(path):
-            if self._is_ours(path, self._list.names()):
+            if self._is_ours(path, self._list.prints()):
                 path.unlink(missing_ok=True)
                 self._list.drop({name})
             else:

@@ -29,7 +29,7 @@ from ..core.documents import (
 )
 from ..core.ingest import IngestResult
 from ..core.local_first import current_original_pages_state
-from ..core.own_files import what_is_left
+from ..core.own_files import not_deleted
 from ..core.persistence import get_disk_query_cache
 from ..core.pii_detector import (
     PIIMatch,
@@ -216,7 +216,7 @@ def _clean_up_after_delete(
             first = first or exc
     if first is not None:
         raise first
-    return cleared
+    return {**cleared, **not_deleted(container)}
 
 
 def _remove_document(document_id: str, container: ServiceContainer) -> dict[str, Any]:
@@ -231,11 +231,13 @@ def _remove_document(document_id: str, container: ServiceContainer) -> dict[str,
     )
 
 
-def _answer_to_delete(container: ServiceContainer) -> JSONResponse | None:
-    """Nothing, or with status 200 what the app could not remove yet."""
-    data_dir = getattr(container, "data_dir", None)
-    left = [left for left in (what_is_left(data_dir), get_decision_logger().what_stays()) if left] if data_dir else []
-    return JSONResponse({"message": " ".join(left)}) if left else None
+def _left_message(cleared: dict[str, Any]) -> dict[str, str]:
+    return {"message": cleared["not_deleted"]} if "not_deleted" in cleared else {}
+
+
+def _answer_to_delete(cleared: dict[str, Any]) -> JSONResponse | None:
+    """Nothing, or with status 200 what the app could not remove."""
+    return JSONResponse(left) if (left := _left_message(cleared)) else None
 
 
 def _forget_conversations(container: ServiceContainer) -> None:
@@ -651,7 +653,7 @@ def delete_document(
     cleared = _remove_document(document_id, container)
     audit_trail.record(request, AuditAction.DELETE, {"document_id": document_id, "title": doc.title, **cleared})
     _emit_document_change_event("delete", {"document_id": document_id})
-    return _answer_to_delete(container)
+    return _answer_to_delete(cleared)
 
 
 @router.delete("", status_code=204)
@@ -675,7 +677,7 @@ def delete_all_documents(
     )
     audit_trail.record(request, AuditAction.DELETE, {"all_documents": True, "count": count, **cleared})
     _emit_document_change_event("delete_all", {"count": count})
-    return _answer_to_delete(container)
+    return _answer_to_delete(cleared)
 
 
 @router.post("/upload", response_model=IngestResponse | UploadStatus)

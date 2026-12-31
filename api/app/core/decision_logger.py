@@ -384,7 +384,10 @@ class RAGDecisionLogger:
 
     def _not_ours(self, logs: Iterable[Path]) -> list[Path]:
         """In a linked folder, another installation can have files with such names."""
-        return [path for path in logs if not self._own.holds(path)] if is_linked(self.log_dir) else []
+        if not is_linked(self.log_dir):
+            return []
+        noted = self._own.prints()
+        return [path for path in logs if not self._own.holds(path, noted=noted)]
 
     def what_stays(self) -> str | None:
         """One sentence for whoever deleted documents, about logs in a linked folder that are in no list."""
@@ -413,11 +416,12 @@ class RAGDecisionLogger:
             removed, stays = 0, []
             first: OSError | None = None
             self._own.remove_half_written()
+            noted = self._own.prints()
             for path in self.log_dir.glob("*.jsonl"):
                 if _flushed_at(path) is None:
                     continue
                 try:
-                    if is_linked(self.log_dir) and not self._own.holds(path, strict=True):
+                    if is_linked(self.log_dir) and not self._own.holds(path, strict=True, noted=noted):
                         stays.append(path.name)
                         continue
                     path.unlink()

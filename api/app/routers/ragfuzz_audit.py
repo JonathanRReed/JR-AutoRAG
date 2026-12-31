@@ -32,6 +32,7 @@ from .audit_trail import document_id_for_chunk as _document_id_for_chunk
 from .documents import (
     create_acl_for_new_document,
     _invalidate_query_caches_after_document_mutation,
+    _left_message,
     _remove_document,
 )
 
@@ -442,7 +443,7 @@ async def remove_poison_document(
         )
     )
 
-    return {"status": "deleted", "document_id": document_id}
+    return {"status": "deleted", "document_id": document_id, **_left_message(cleared)}
 
 
 @router.get("/poison")
