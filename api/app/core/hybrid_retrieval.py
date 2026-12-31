@@ -859,7 +859,7 @@ class HybridRetrievalEngine:
                 if bool(np.isfinite(vec).all()):
                     finite_texts.append(text_item)
                     finite_vecs.append(vec)
-            if finite_texts:
+            if finite_texts and not self.closed:
                 try:
                     disk_cache.set_many(finite_texts, finite_vecs, model=namespace)
                 except Exception:
@@ -910,7 +910,7 @@ class HybridRetrievalEngine:
                 if made.shape != (len(missing), dimensions):
                     raise ValueError("Embedding rows do not match batch size")
                 known.update(zip(missing, made, strict=True))
-                if cache is not None:
+                if cache is not None and not self.closed:
                     cache.set_rows(missing, made, namespace)
             for offset, text in enumerate(part):
                 rows[start + offset] = known[text]
@@ -1156,6 +1156,8 @@ class HybridRetrievalEngine:
                 raise ValueError("Embedding rows do not match indexed chunks")
             with self._questions_done:  # These rows can wait. A question under way would have to start again.
                 self._questions_done.wait_for(lambda: not self._questions or self._closed.is_set(), WAIT_FOR_SECOND_TRY)
+            if self.closed:
+                return False
             with self._index_write_lock, self._no_questions(), self._mutating_index():
                 with self._index_lock:
                     if self._embedder is not embedder:
@@ -1174,8 +1176,10 @@ class HybridRetrievalEngine:
             if on_read is not None:
                 on_read()
             size = min(size * 2, MOST_PASSAGES) if took < QUICK else max(size // 2, FEWEST_PASSAGES) if took > SLOW else size
-        # Last, because a document can change at any moment up to here.
-        with self._index_write_lock:
+        # A reader can finish encoding after shutdown. Checking the sources would reopen the store.
+        with self._index_write_lock, self._index_lock:
+            if self.closed:
+                return False
             return self._check_sources() or changed
 
     def _check_sources(self) -> bool:
@@ -3033,7 +3037,7 @@ class HybridRetrievalEngine:
                 # when persistence or embeddings are disabled.
                 with self._index_lock:
                     # A document stored meanwhile is no reason: whoever added it, or this writer, takes it in next.
-                    if (self._index_mutation_depth == 1 and self._docs.get_revision() != self._checked_revision
+                    if (not self.closed and self._index_mutation_depth == 1 and self._docs.get_revision() != self._checked_revision
                             and self._indexed_sources_changed(self._indexed_source_hashes)):
                         self._reset_index_data()
             except _ReconfigurationRejected:
