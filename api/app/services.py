@@ -35,7 +35,7 @@ from .core import (
 from .core.autotune.exam import Exam
 from .core.document_view import DocumentView, is_masked
 from .core.orchestrator import planner_config_state, restore_planner_config_state
-from .core.paths import configured_data_dir, keep_private, migrate_legacy_files, set_active_data_dir
+from .core.paths import configured_data_dir, keep_private, migrate_legacy_files, release_active_data_dir, set_active_data_dir
 from .core.secrets_vault import restore_key_changes
 from .schemas.config import AppConfig, ProviderConfig
 
@@ -234,6 +234,7 @@ class ServiceContainer:
             del self.__dict__[name]
         engine.close(seconds)
         del engine
+        release_active_data_dir(self)
         _forget_container(self)
         gc.collect()  # The engine and the orchestrator refer to each other.
 

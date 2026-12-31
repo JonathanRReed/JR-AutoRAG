@@ -98,6 +98,12 @@ def set_active_data_dir(path: Path | str | None, owner: object | None = None) ->
     _active_owner = weakref.ref(owner) if owner is not None else None
 
 
+def release_active_data_dir(owner: object) -> None:
+    """Closing an older container must leave the current one's directory alone."""
+    if _active_owner is not None and _active_owner() is owner:
+        set_active_data_dir(None)
+
+
 def get_active_data_dir() -> Path | None:
     """The directory set by the running container, if it is still in use.
 
@@ -376,6 +382,7 @@ __all__ = [
     "migrate_legacy_audit_logs",
     "migrate_legacy_file",
     "migrate_legacy_files",
+    "release_active_data_dir",
     "set_active_data_dir",
     "warn_about_legacy_leftovers",
 ]

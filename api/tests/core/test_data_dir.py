@@ -171,6 +171,16 @@ def test_singleton_built_before_container_follows_it(isolated: Path) -> None:
     assert paths.get_data_dir() == isolated / "start" / "data"
 
 
+def test_only_the_current_container_releases_its_directory_on_close(isolated: Path) -> None:
+    first = ServiceContainer(base_path=isolated / "first")
+    second = ServiceContainer(base_path=isolated / "second")
+    first.close()
+    assert paths.get_active_data_dir() == second.data_dir
+    second.close()
+    assert paths.get_active_data_dir() is None
+    assert paths.get_data_dir() == isolated / "start" / "data"
+
+
 def test_removed_container_directory_lapses(isolated: Path) -> None:
     """A container that outlives its directory must not pin writes to it.
 
