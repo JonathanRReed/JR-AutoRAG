@@ -33,6 +33,7 @@ HALF_SAVED = r"\.[a-z0-9_]{8}\.tmp"
 _LINE = re.compile(r"([+-])([0-9a-f]{64}) ([^/]+)/(.+)")  # "-" marks a file that must go.
 _ANY = "0" * 64  # Instead of a fingerprint: a half-written file. Its name was new, so the name alone tells whose it is.
 _list_lock = threading.RLock()
+_WAIT = 60.0  # Seconds. Another process can be saving a large index to a slow disk.
 
 
 def plain_file(path: Path, strict: bool = False) -> bool:
@@ -87,14 +88,19 @@ class OwnList:
         from filelock import FileLock
 
         self._folder, self._path = folder, folder.parent / LIST
-        self._lock = FileLock(f"{self._path}.lock", timeout=10)
+        self._lock = FileLock(f"{self._path}.lock", timeout=_WAIT)
 
     @contextmanager
     def alone(self) -> Iterator[bool]:
-        """No other thread, and no other process of this installation, changes the list meanwhile. False if other processes might."""
+        """No other thread, and no other process of this installation, changes the list meanwhile. False if this disk can't lock.
+
+        Raises ``TimeoutError`` when another process doesn't let go. Then nothing may be changed.
+        """
         with _list_lock:
             try:
                 self._lock.acquire()
+            except TimeoutError:
+                raise
             except (OSError, NotImplementedError) as error:  # Not every disk can lock. One process is still safe.
                 logger.warning("%s could not be locked: %s", self._path, type(error).__name__)
             try:
@@ -124,14 +130,17 @@ class OwnList:
         """At the start: what a save left that was killed. Nobody is saving while this holds the lock."""
         if not (names := {name for name in self.names() if name.endswith(".tmp")}):
             return
-        with self.alone() as locked:
-            for name in names if locked else ():
-                try:
-                    if plain_file(self._folder / name, strict=True):
-                        (self._folder / name).unlink(missing_ok=True)
-                    self.drop([name])
-                except OSError as error:  # The next start tries again.
-                    logger.warning("%s could not be deleted: %s", self._folder / name, type(error).__name__)
+        try:
+            with self.alone() as locked:
+                for name in names if locked else ():
+                    try:
+                        if plain_file(self._folder / name, strict=True):
+                            (self._folder / name).unlink(missing_ok=True)
+                        self.drop([name])
+                    except OSError as error:  # The next start tries again.
+                        logger.warning("%s could not be deleted: %s", self._folder / name, type(error).__name__)
+        except TimeoutError:  # Somebody is saving. The next start tries again.
+            logger.warning("Half-written files in %s were not deleted: another process is saving", self._folder)
 
     def note(self, name: str, content: bytes | Path) -> None:
         """Call this before the file is written, with its content or a whole copy of it.
@@ -141,17 +150,17 @@ class OwnList:
         self._add(name, _print(content))
 
     def _add(self, name: str, print_: str) -> None:
-        with self.alone():
-            try:
+        try:
+            with self.alone():
                 if self._path.is_symlink():
                     raise OSError(errno.ELOOP, "The list of the app's own files is a link", str(self._path))
                 # The line break in front ends a line that was cut off.
                 with os.fdopen(os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600), "ab") as lines:
                     lines.write(f"\n+{print_} {self._folder.name}/{name}\n".encode())
-            except OSError as error:
-                if is_linked(self._folder):
-                    raise
-                logger.warning("%s could not be written: %s", self._path, type(error).__name__)
+        except OSError as error:
+            if is_linked(self._folder):
+                raise
+            logger.warning("%s could not be written: %s", self._path, type(error).__name__)
 
     def prints(self, marks: str = "+-") -> dict[str, set[str]]:
         """The names in the list with their fingerprints. For many files, read this once and give it to ``holds``."""
@@ -182,29 +191,26 @@ class OwnList:
 
     def written(self, name: str) -> None:
         """Call this after a file was replaced: only the last note about it counts."""
-        with self.alone():
-            last = [line for line in self._lines() if (found := self._mine(line)) and found[4] == name][-1:]
-            self._change(lambda line, found: line if found[4] != name or [line] == last else None)
+        def last(lines: list[str]) -> Callable[[str, re.Match[str]], str | None]:
+            newest = [line for line in lines if (found := self._mine(line)) and found[4] == name][-1:]
+            return lambda line, found: line if found[4] != name or [line] == newest else None
+
+        self._change(last)
 
     def drop(self, names: Iterable[str]) -> None:
         """These files are gone."""
         gone = set(names)
-        self._change(lambda line, found: None if found[4] in gone else line)
+        self._change(lambda _: lambda line, found: None if found[4] in gone else line)
 
     def drop_gone(self) -> None:
         """Take off all names without a file. Under the lock, because a name comes into the list before its file is there."""
-        def gone() -> list[str]:
-            return [name for name in self.names() if is_gone(self._folder / name)]
-
-        if gone():
-            with self.alone():
-                self.drop(gone())
+        self._change(lambda _: lambda line, found: None if is_gone(self._folder / found[4]) else line)
 
     def mark(self, names: Iterable[str] | None = None, why: str = "the disk is not connected") -> None:
         """These files, or all, can't be deleted now. ``finish_deletions`` does it at a later start. Raises if that can't be written down."""
         marked = None if names is None else set(names)
         logger.warning("Files in %s could not be deleted: %s", self._folder, why)
-        self._change(lambda line, found: f"-{line[1:]}" if marked is None or found[4] in marked else line, strict=True)
+        self._change(lambda _: lambda line, found: f"-{line[1:]}" if marked is None or found[4] in marked else line, strict=True)
 
     def _mine(self, line: str) -> re.Match[str] | None:
         found = _LINE.fullmatch(line)
@@ -218,26 +224,27 @@ class OwnList:
             pass
         return []
 
-    def _change(self, new: Callable[[str, re.Match[str]], str | None], strict: bool = False) -> None:
+    def _change(self, rule: Callable[[list[str]], Callable[[str, re.Match[str]], str | None]], strict: bool = False) -> None:
+        """``rule`` gets all lines and gives what becomes of each. It's asked again under the lock."""
         from .persistence import _atomic_write_text
 
         def changed() -> list[str] | None:
             lines = self._lines()
+            new = rule(lines)
             left = [kept for line in dict.fromkeys(lines) if (kept := new(line, found) if (found := self._mine(line)) else line)]
             return left if left != lines else None
 
         if changed() is None:  # Mostly so. Then no lock file is made.
             return
-        with self.alone():
-            if (left := changed()) is None:
-                return
-            try:
-                _atomic_write_text(self._path, "".join(f"{line}\n" for line in left))
-            except OSError as error:
-                if strict:
-                    raise
-                # A name too many in the list is harmless: its file is gone.
-                logger.warning("%s could not be written: %s", self._path, type(error).__name__)
+        try:
+            with self.alone():
+                if (left := changed()) is not None:
+                    _atomic_write_text(self._path, "".join(f"{line}\n" for line in left))
+        except OSError as error:
+            if strict:
+                raise
+            # A name too many in the list is harmless: its file is gone.
+            logger.warning("%s could not be written: %s", self._path, type(error).__name__)
 
 
 def finish_deletions(data_dir: Path) -> None:
@@ -317,7 +324,7 @@ class OwnFiles:
             logger.warning("%s could not be looked through: %s", self._folder, type(error).__name__)
 
     def _made_from(self, path: Path, strict: bool = False) -> set[str] | None:
-        """``strict``: raise if a file with a name of the app can't be read."""
+        """``strict``: raise if it can't be read."""
         if not self._readable.fullmatch(path.name) or not plain_file(path):
             return None
         try:
@@ -326,7 +333,7 @@ class OwnFiles:
                     return None
             return self._documents(path.name, json.loads(path.read_bytes()))
         except Exception as error:  # It can hold anything.
-            if strict and isinstance(error, OSError) and self._names.fullmatch(path.name) and not is_gone(path):
+            if strict and isinstance(error, OSError) and not is_gone(path):
                 raise
             return None
 
@@ -334,14 +341,16 @@ class OwnFiles:
         half = self._half.fullmatch(name) if self._half is not None else None
         return half is not None and (self._names.fullmatch(half[1]) is not None or half[1] in noted and self._readable.fullmatch(half[1]) is not None)
 
-    def _is_ours(self, path: Path, noted: dict[str, set[str]]) -> bool:
+    def _is_ours(self, path: Path, noted: dict[str, set[str]], asked: bool = False) -> bool:
+        """Raises if the app gives such a name, or ``asked`` for this very file, and it can't be read."""
         if is_linked(self._folder):
             return self._list.holds(path, strict=True, noted=noted)
         if not plain_file(path, strict=True):
             return False
         if self._is_half(path.name, noted):
             return True
-        return bool(self._names.fullmatch(path.name)) and path.name in noted or self._made_from(path, strict=True) is not None
+        named = self._names.fullmatch(path.name) is not None
+        return named and path.name in noted or self._made_from(path, strict=asked or named or path.name in noted) is not None
 
     def delete(self, similar: str) -> None:
         """Delete all of them. What ``similar`` matches and stays is named in the log. Every file is tried; the first failure is raised."""
@@ -376,7 +385,7 @@ class OwnFiles:
                     half.unlink(missing_ok=True)
                     self._list.drop([half.name])
         if not is_gone(path):
-            if self._is_ours(path, self._list.prints()):
+            if self._is_ours(path, self._list.prints(), asked=True):
                 path.unlink(missing_ok=True)
                 self._list.drop({name})
             else:

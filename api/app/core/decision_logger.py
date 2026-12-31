@@ -15,6 +15,7 @@ This data can be used to fine-tune:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 from collections.abc import Iterable
@@ -26,6 +27,8 @@ from typing import Any
 from .own_files import OwnList, is_away, is_linked, plain_file, say_what_stays
 from .paths import bind_to_data_dir, data_path, is_stale
 from .persistence import _atomic_write_text
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -315,7 +318,10 @@ class RAGDecisionLogger:
                 len(self._hard_negatives)
             )
             if total >= self._flush_threshold:
-                self.flush()
+                try:
+                    self.flush()
+                except TimeoutError:  # Another process is saving. What isn't written stays here, and the next entry tries again.
+                    logger.warning("The training logs were not written yet: another process is saving")
 
     def flush(self) -> None:
         """Flush all logs to disk."""

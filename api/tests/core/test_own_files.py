@@ -11,7 +11,7 @@ import shutil
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +21,7 @@ import pytest
 from fastapi.testclient import TestClient
 from filelock import FileLock, Timeout
 
-from app.core import artifact_builder, retention
+from app.core import artifact_builder, own_files, retention
 from app.core.artifact_builder import ArtifactBuilder
 from app.core.audit import AuditAction, get_audit_log
 from app.core.chunking import Chunk
@@ -577,6 +577,51 @@ def test_another_process_waits_while_the_list_changes(tmp_path, monkeypatch) -> 
         assert own.names() == {"graph_3.json"}
     noting.join()
     assert own.names() == {"graph_3.json", "graph_4.json"}
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_list_that_another_process_keeps_is_not_changed(tmp_path, monkeypatch, linked) -> None:
+    monkeypatch.setattr(own_files, "_WAIT", 0.05)
+    (tmp_path / "shared").mkdir()
+    for folder in FOLDERS:
+        (tmp_path / folder).symlink_to(tmp_path / "shared", target_is_directory=True) if linked else (tmp_path / folder).mkdir()
+    own, logs = OwnList(tmp_path / "artifacts"), RAGDecisionLogger(tmp_path / "rag_training_logs")
+    own.note("graph_1.json", b"1")
+    own.note(".graph_1.json.abcdefgh.tmp", b"half")
+    before = (tmp_path / LIST).read_bytes()
+    with FileLock(tmp_path / f"{LIST}.lock"):
+        with pytest.raises(TimeoutError) if linked else nullcontext():  # In an ordinary folder the content tells whose it is.
+            own.note("graph_2.json", b"2")
+        with pytest.raises(TimeoutError):
+            own.mark()
+        own.drop_gone()
+        own.written("graph_1.json")
+        finish_deletions(tmp_path)
+        logs._flush_threshold = 1
+        logs.log_gate_decision("question", "retrieve", 1.0, "question")
+        assert (tmp_path / LIST).read_bytes() == before and not list((tmp_path / "rag_training_logs").iterdir())
+    logs.flush()  # It was kept meanwhile.
+    assert len(list((tmp_path / "rag_training_logs").iterdir())) == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root can read everything")
+@pytest.mark.parametrize("noted", [False, True])
+@pytest.mark.parametrize("what", ["one", "all"])
+def test_facts_of_an_imported_document_that_cannot_be_read(tmp_path, what, noted) -> None:
+    facts = LangExtractEnricher(data_dir=tmp_path)
+    path = facts.persist_artifact("imported 7", {**FACTS, "document_id": "imported 7"})
+    if not noted:
+        (tmp_path / LIST).unlink()
+    path.chmod(0o000)
+    delete = facts.delete_all_artifacts if what == "all" else lambda: facts.delete_artifact("imported 7")
+    if what == "one" or noted:
+        with pytest.raises(PermissionError):
+            delete()
+    else:
+        delete()  # Nothing says that this file is the app's: any name with ".json" can be somebody else's. The log names it.
+    path.chmod(0o600)
+    delete()
+    assert list((tmp_path / "extractions").iterdir()) == []
 
 
 def test_a_log_in_a_linked_folder_survives_a_full_disk(tmp_path, monkeypatch) -> None:
