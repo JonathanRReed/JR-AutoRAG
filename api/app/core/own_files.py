@@ -75,15 +75,21 @@ class OwnList:
     def names(self, marks: str = "+-") -> set[str]:
         return {found[4] for line in self._lines() if (found := self._mine(line)) and found[1] in marks}
 
-    def holds(self, path: Path, marks: str = "+-") -> bool:
-        """Whether this file still is what this installation wrote."""
+    def holds(self, path: Path, marks: str = "+-", strict: bool = False) -> bool:
+        """Whether this file still is what this installation wrote. ``strict``: raise if it's there and can't be read."""
         prints = {found[2] for line in self._lines() if (found := self._mine(line)) and found[4] == path.name and found[1] in marks}
-        if not prints or not plain_file(path):
+        if not prints:
             return False
         try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                return False
             with open(path, "rb") as file:
                 return hashlib.file_digest(file, "sha256").hexdigest() in prints
+        except FileNotFoundError:
+            return False
         except OSError:
+            if strict:
+                raise
             return False
 
     def written(self, name: str, content: bytes) -> None:
@@ -96,10 +102,10 @@ class OwnList:
         gone = set(names)
         self._change(lambda line, found: None if found[4] in gone else line)
 
-    def mark(self, names: Iterable[str] | None = None) -> None:
-        """The disk is away. ``finish_deletions`` deletes these files, or all, once it is back."""
+    def mark(self, names: Iterable[str] | None = None, why: str = "the disk is not connected") -> None:
+        """These files, or all, can't be deleted now. ``finish_deletions`` does it at a later start."""
         marked = None if names is None else set(names)
-        logger.warning("Files in %s could not be deleted: the disk is not connected", self._folder)
+        logger.warning("Files in %s could not be deleted: %s", self._folder, why)
         self._change(lambda line, found: f"-{line[1:]}" if marked is None or found[4] in marked else line)
 
     def _line(self, name: str, content: bytes) -> str:
@@ -135,14 +141,15 @@ def finish_deletions(data_dir: Path) -> None:
     """At the start: delete what could not be deleted while its disk was away. ``IndexPersistence`` does it for the index."""
     for folder in (data_dir / name for name in FOLDERS if name != "indexes"):
         own = OwnList(folder)
-        if folder.is_dir() and (names := own.names("-")):
+        done = []
+        for name in own.names("-") if folder.is_dir() else ():
             try:
-                for name in names:
-                    if own.holds(folder / name, "-"):
-                        (folder / name).unlink(missing_ok=True)
-                own.drop(names)
+                if own.holds(folder / name, "-", strict=True):
+                    (folder / name).unlink(missing_ok=True)
+                done.append(name)
             except OSError as error:  # The next start tries again.
-                logger.warning("Files in %s could not be deleted: %s", folder, type(error).__name__)
+                logger.warning("%s could not be deleted: %s", folder / name, type(error).__name__)
+        own.drop(done)
 
 
 def what_is_left(data_dir: Path) -> str | None:
@@ -159,10 +166,13 @@ class OwnFiles:
     ``names`` matches the names that this app gives there. ``documents`` gives the ids of the documents that a file was made from,
     or None if its name or its parsed content is not from this app.
     ``atomic``: the files are saved with ``_atomic_write_text``, so a save that was killed leaves a file with a longer name.
+    A file that isn't in the list is read only if its name matches ``readable`` and it starts with ``begins``: someone else's can be huge.
     """
 
-    def __init__(self, folder: Path, names: re.Pattern[str], documents: Callable[[str, Any], set[str] | None], atomic: bool = False) -> None:
+    def __init__(self, folder: Path, names: re.Pattern[str], documents: Callable[[str, Any], set[str] | None], atomic: bool = False,
+                 readable: re.Pattern[str] | None = None, begins: str = "{") -> None:
         self._folder, self._names, self._documents = folder, names, documents
+        self._readable, self._begins = readable or names, begins.replace("\n", os.linesep).encode()
         self._list = OwnList(folder)
         self._half = re.compile(rf"\.(?:{names.pattern}){HALF_SAVED}") if atomic else None
 
@@ -181,14 +191,19 @@ class OwnFiles:
                     self._list.note(path.name, path.read_bytes())
 
     def _made_from(self, path: Path) -> set[str] | None:
+        if not self._readable.fullmatch(path.name) or not plain_file(path):
+            return None
         try:
-            return self._documents(path.name, json.loads(path.read_bytes())) if plain_file(path) else None
+            with open(path, "rb") as file:
+                if file.read(len(self._begins)) != self._begins:
+                    return None
+            return self._documents(path.name, json.loads(path.read_bytes()))
         except Exception:  # It can hold anything.
             return None
 
     def _is_ours(self, path: Path, noted: set[str]) -> bool:
         if is_linked(self._folder):
-            return path.name in noted and self._list.holds(path)
+            return path.name in noted and self._list.holds(path, strict=True)
         if not plain_file(path):
             return False
         if self._half is not None and self._half.fullmatch(path.name):
@@ -202,11 +217,11 @@ class OwnFiles:
             return
         noted, gone, stays, first = self._list.names(), set(), [], None
         for path in self._folder.iterdir() if self._folder.is_dir() else ():
-            if not self._is_ours(path, noted):
-                if path.match(similar):
-                    stays.append(path.name)
-                continue
             try:
+                if not self._is_ours(path, noted):
+                    if path.match(similar):
+                        stays.append(path.name)
+                    continue
                 path.unlink(missing_ok=True)
                 gone.add(path.name)
             except OSError as error:

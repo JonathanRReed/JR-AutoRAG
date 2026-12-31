@@ -62,7 +62,7 @@ OTHERS = {
 def _fill(data: Path, files: dict) -> None:
     for name, content in files.items():
         (data / name).parent.mkdir(parents=True, exist_ok=True)
-        (data / name).write_text(content if isinstance(content, str) else json.dumps(content))
+        (data / name).write_text(content if isinstance(content, str) else json.dumps(content, indent=2, sort_keys=True))
 
 
 def _links_and_folders(data: Path) -> None:
@@ -332,3 +332,60 @@ def test_a_loaded_index_in_a_linked_folder_is_this_installations(tmp_path, load)
     kept = {"default_trees.json", "default_trees_metadata.json"}
     assert {path.name for path in (tmp_path / "shared").iterdir()} == kept | (set() if load else {
         "default_chunks.json", "default_embeddings.npy", "default_metadata.json"})
+
+
+def test_two_installations_that_log_in_the_same_second_take_two_files(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(RAGDecisionLogger, "flush", _flush_at(iter([0] * 4)))
+    (tmp_path / "shared").mkdir()
+    loggers = {}
+    for name in ("Alpha", "Bravo"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "rag_training_logs").symlink_to(tmp_path / "shared", target_is_directory=True)
+        loggers[name] = RAGDecisionLogger(tmp_path / name / "rag_training_logs")
+    for name, logger in (*loggers.items(), *loggers.items()):
+        logger.log_gate_decision(name, "retrieve", 1.0, name)
+        logger.flush()
+    held = sorted((path.read_text().count("Alpha"), path.read_text().count("Bravo")) for path in (tmp_path / "shared").iterdir())
+    assert [bool(alpha) + bool(bravo) for alpha, bravo in held] == [1, 1]
+    assert loggers["Alpha"].clear() == 1
+    assert [("Alpha" in path.read_text(), "Bravo" in path.read_text()) for path in (tmp_path / "shared").iterdir()] == [(False, True)]
+    assert loggers["Bravo"].clear() == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root can read everything")
+def test_a_file_that_cannot_be_read_at_the_start_goes_at_a_later_one(tmp_path) -> None:
+    shared, away = tmp_path / "shared", tmp_path / "away"
+    with _installation(tmp_path / "a", shared) as (container, client):
+        _write_all_kinds(container, "Alpha")
+        shared.rename(away)
+        assert client.delete("/documents").status_code == 200
+    away.rename(shared)
+    locked = [next((shared / "artifacts").iterdir()), next((shared / "extractions").iterdir()), shared / "indexes" / "default_metadata.json"]
+    for path in locked:
+        path.chmod(0)
+    with _installation(tmp_path / "a", shared):
+        assert set(locked) <= {path for path in shared.rglob("*") if path.is_file()}
+    for path in locked:
+        path.chmod(0o600)
+    with _installation(tmp_path / "a", shared):
+        assert _files(shared) == {} and _listed(tmp_path / "a") == []
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_strangers_big_file_is_not_read(tmp_path, monkeypatch, linked) -> None:
+    folders = {name: tmp_path / "data" / name for name in ("artifacts", "extractions")}
+    for name, folder in folders.items():
+        folder.parent.mkdir(exist_ok=True)
+        (tmp_path / "shared" / name).mkdir(parents=True)
+        folder.symlink_to(tmp_path / "shared" / name, target_is_directory=True) if linked else folder.mkdir()
+        for stranger in ("backup.bin", "graph_backup.json", "backup.json"):
+            (folder / stranger).write_text('{"rows": [1, 2, 3]}')
+    read, read_bytes = [], Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda path: read.append(path.name) or read_bytes(path))
+    builder, facts = ArtifactBuilder(str(folders["artifacts"])), LangExtractEnricher(data_dir=tmp_path / "data")
+    for owner in (builder, facts):
+        owner.take_over(lambda: {"a"})
+    builder.reset()
+    facts.delete_all_artifacts()
+    assert not {"backup.bin", "graph_backup.json", "backup.json"} & set(read)
+    assert all(len(list(folder.iterdir())) == 3 for folder in folders.values())

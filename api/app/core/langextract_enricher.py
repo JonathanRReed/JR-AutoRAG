@@ -37,7 +37,8 @@ class LangExtractEnricher:
         self._data_dir = Path(data_dir) if data_dir else get_data_dir()
         self._artifact_dir = self._data_dir / "extractions"
         self._artifact_dir.mkdir(parents=True, exist_ok=True)
-        self._own = OwnFiles(self._artifact_dir, _NAMES, _documents)
+        # With sorted keys, every file that ``persist_artifact`` writes begins like this.
+        self._own = OwnFiles(self._artifact_dir, _NAMES, _documents, readable=re.compile(r"(?s).+\.json"), begins='{\n  "claims_count": ')
 
     def is_enabled(
         self,

@@ -1277,7 +1277,12 @@ class IndexPersistence:
             return failed is None
 
         for metadata, files in parts.items():
-            if linked and not self._own.holds(metadata, "-" if marked else "+-"):
+            try:
+                ours = not linked or self._own.holds(metadata, "-" if marked else "+-", strict=True)
+            except OSError as exc:  # A later start tries again. This one goes on, because a new index takes the place of these files.
+                ours = False
+                self._own.mark([metadata.name], type(exc).__name__)
+            if not ours:
                 stays += [path for path in (metadata, *files) if os.path.lexists(path)]
             elif delete(files) or not linked:  # Without the metadata nobody could tell whose the rest is.
                 delete([metadata])

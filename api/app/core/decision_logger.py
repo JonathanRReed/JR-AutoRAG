@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import threading
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -342,14 +342,26 @@ class RAGDecisionLogger:
     def _write_logs(self, filename: str, logs: list) -> None:
         """Write logs to JSONL file."""
         with self._lock:
-            filepath = self.log_dir / filename
+            filepath = self._free_place(self.log_dir / filename)
             text = "".join(json.dumps(asdict(log)) + "\n" for log in logs).encode()
-            if not filepath.exists():
-                self._own.note(filename, text)
-            elif self._own.holds(filepath):
-                self._own.note(filename, filepath.read_bytes() + text)
+            before = filepath.read_bytes() if filepath.exists() else b""
+            if not before or self._own.holds(filepath):
+                self._own.note(filepath.name, before + text)
             with open(filepath, "ab") as f:
                 f.write(text)
+
+    def _free_place(self, path: Path) -> Path:
+        """In a linked folder another installation can have a log of the same second. Then the next free second is taken."""
+        while is_linked(self.log_dir):
+            try:
+                path.open("xb").close()
+                break
+            except FileExistsError:
+                if self._own.holds(path):
+                    break
+                then = datetime.strptime(path.stem[-15:], "%Y%m%d_%H%M%S") + timedelta(seconds=1)
+                path = path.with_name(f"{path.stem[:-15]}{then:%Y%m%d_%H%M%S}.jsonl")
+        return path
 
     def files_before(self, cutoff: datetime) -> list[Path]:
         """Log files flushed before ``cutoff``.
@@ -389,10 +401,10 @@ class RAGDecisionLogger:
             for path in self.log_dir.glob("*.jsonl"):
                 if _flushed_at(path) is None:
                     continue
-                if not self._is_ours(path):
-                    stays.append(path.name)
-                    continue
                 try:
+                    if is_linked(self.log_dir) and not self._own.holds(path, strict=True):
+                        stays.append(path.name)
+                        continue
                     path.unlink()
                     removed += 1
                 except FileNotFoundError:
