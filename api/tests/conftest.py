@@ -6,6 +6,7 @@ import ctypes
 import os
 import sys
 import tempfile
+import threading
 import weakref
 from contextlib import ExitStack
 from functools import wraps
@@ -46,7 +47,7 @@ import pytest  # noqa: E402
 def _close_test_services():
     """Tests often build services without running the app's shutdown sequence."""
     from app import services, state
-    from app.core import paths, persistence
+    from app.core import paths, persistence, retention
     from app.core.autotune.store import ExamStore
     from app.core.documents import DocumentStore
 
@@ -66,6 +67,8 @@ def _close_test_services():
 
     containers = []
     with pytest.MonkeyPatch.context() as patch, ExitStack() as stores:
+        # App shutdown stops future purges. A test calling the routes directly skips startup.
+        patch.setattr(retention, "_stopping", threading.Event())
         # Keep the enclosing fixture's services in place, then restore them even if a test calls monkeypatch.undo().
         for module, name in (
             (paths, "_active_dir"), (paths, "_active_owner"), (state, "_orchestrator"),

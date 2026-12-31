@@ -51,9 +51,6 @@ class FailingAuditLog:
         raise OSError("audit write failed")
 
 
-from app.core import retention as _retention_module  # noqa: E402
-
-
 def _retention():
     # Imported here so each test fails on its own while the module is missing.
     from app.core import retention
@@ -88,8 +85,6 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[TestC
     _patch_world(tmp_path, monkeypatch)
     container = ServiceContainer(base_path=tmp_path / "data")
     app.dependency_overrides[get_container] = lambda: container
-    # A test that ran the service lifespan left the module stopped, as shutdown does.
-    _retention_module.resume()
     try:
         yield TestClient(app), container
     finally:
