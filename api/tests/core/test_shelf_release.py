@@ -5,7 +5,6 @@ import json
 import os
 import pty
 import re
-import select
 import signal
 import subprocess
 import sys
@@ -80,6 +79,7 @@ class Person:
                 os.dup2(os.open(stdin, os.O_RDONLY), 0)
             os.execve(sys.executable, [sys.executable, "-m", "app.cli", *args], env)
         self.child, self.text = child, ""
+        os.set_blocking(self.out, False)  # ``select`` can't wait for it when a thousand files are open.
         import fcntl
         import struct
         import termios
@@ -93,10 +93,11 @@ class Person:
         return self.text
 
     def _more(self):
-        if not select.select([self.out], [], [], 0.2)[0]:
-            return True
         try:
             data = os.read(self.out, 65536)
+        except BlockingIOError:
+            time.sleep(0.02)
+            return True
         except OSError:  # The program has ended.
             return False
         self.text += data.decode("utf-8", "replace").replace("\r\n", "\n")
