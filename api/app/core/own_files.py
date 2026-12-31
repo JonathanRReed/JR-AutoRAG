@@ -178,10 +178,10 @@ class OwnList:
                 self.drop(gone())
 
     def mark(self, names: Iterable[str] | None = None, why: str = "the disk is not connected") -> None:
-        """These files, or all, can't be deleted now. ``finish_deletions`` does it at a later start."""
+        """These files, or all, can't be deleted now. ``finish_deletions`` does it at a later start. Raises if that can't be written down."""
         marked = None if names is None else set(names)
         logger.warning("Files in %s could not be deleted: %s", self._folder, why)
-        self._change(lambda line, found: f"-{line[1:]}" if marked is None or found[4] in marked else line)
+        self._change(lambda line, found: f"-{line[1:]}" if marked is None or found[4] in marked else line, strict=True)
 
     def _mine(self, line: str) -> re.Match[str] | None:
         found = _LINE.fullmatch(line)
@@ -195,7 +195,7 @@ class OwnList:
             pass
         return []
 
-    def _change(self, new: Callable[[str, re.Match[str]], str | None]) -> None:
+    def _change(self, new: Callable[[str, re.Match[str]], str | None], strict: bool = False) -> None:
         from .persistence import _atomic_write_text
 
         def changed() -> list[str] | None:
@@ -210,7 +210,10 @@ class OwnList:
                 return
             try:
                 _atomic_write_text(self._path, "".join(f"{line}\n" for line in left))
-            except OSError as error:  # A name too many in the list is harmless: its file is gone.
+            except OSError as error:
+                if strict:
+                    raise
+                # A name too many in the list is harmless: its file is gone.
                 logger.warning("%s could not be written: %s", self._path, type(error).__name__)
 
 
@@ -327,10 +330,12 @@ class OwnFiles:
         if is_away(self._folder):
             self._list.mark({name})
             return
-        if self._half is not None:  # The name has the document's id, so what a killed save left of it is ours in any folder.
+        if self._half is not None:  # What a killed save left of it. Another installation can have a document with the same id.
+            noted = self._list.names() if is_linked(self._folder) else None
             for half in self._folder.glob(f".{glob.escape(name)}.*.tmp"):
-                if re.fullmatch(re.escape(f".{name}") + HALF_SAVED, half.name) and plain_file(half):
+                if re.fullmatch(re.escape(f".{name}") + HALF_SAVED, half.name) and plain_file(half) and (noted is None or half.name in noted):
                     half.unlink(missing_ok=True)
+                    self._list.drop([half.name])
         if os.path.lexists(path):
             if self._is_ours(path, self._list.names()):
                 path.unlink(missing_ok=True)

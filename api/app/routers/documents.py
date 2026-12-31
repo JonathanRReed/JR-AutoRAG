@@ -234,8 +234,8 @@ def _remove_document(document_id: str, container: ServiceContainer) -> dict[str,
 def _answer_to_delete(container: ServiceContainer) -> JSONResponse | None:
     """Nothing, or with status 200 what the app could not remove yet."""
     data_dir = getattr(container, "data_dir", None)
-    left = what_is_left(data_dir) if data_dir else None
-    return JSONResponse({"message": left}) if left else None
+    left = [left for left in (what_is_left(data_dir), get_decision_logger().what_stays()) if left] if data_dir else []
+    return JSONResponse({"message": " ".join(left)}) if left else None
 
 
 def _forget_conversations(container: ServiceContainer) -> None:

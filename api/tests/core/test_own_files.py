@@ -280,8 +280,13 @@ def test_two_installations_in_one_place_keep_their_own_files(tmp_path, monkeypat
     assert len(others) == 9
     _fill(shared, {"artifacts/graph_notes.json": GRAPH, "indexes/default_notes.json": ""})
     with _installation(tmp_path / "a", shared) as (container, client):
-        assert client.delete(f"/documents/{doc_id}" if what == "one" else "/documents").status_code == 204
+        reply = client.delete(f"/documents/{doc_id}" if what == "one" else "/documents")
         left = _files(shared)
+        logs = len([name for name in left if name.startswith("rag_")])
+        assert logs == 1 + earlier_version
+        assert (reply.status_code, reply.json()) == (200, {"message": (
+            f"{logs} log file{'s' if logs > 1 else ''} with questions stayed in rag_training_logs. That folder is a link, and the app can't tell "
+            "whether this installation wrote them. Delete them there if they're yours.")})
         notes = {"artifacts/graph_notes.json", "indexes/default_notes.json"}
         assert {name: left[name] for name in others} == others and notes <= left.keys()
         # A log of an earlier version says nothing of whose it is.
@@ -337,6 +342,52 @@ def test_a_loaded_index_in_a_linked_folder_is_this_installations(tmp_path, load)
     kept = {"default_trees.json", "default_trees_metadata.json"}
     assert {path.name for path in (tmp_path / "shared").iterdir()} == kept | (set() if load else {
         "default_chunks.json", "default_embeddings.npy", "default_metadata.json"})
+
+
+def test_a_loaded_index_goes_whole_although_the_list_has_an_earlier_one(tmp_path) -> None:
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "indexes").symlink_to(tmp_path / "shared", target_is_directory=True)
+    index = IndexPersistence(tmp_path / "indexes")
+    for number, by in enumerate((index, IndexPersistence(tmp_path / "shared"))):
+        saved = IndexMetadata(corpus_version="v", config_hash="c", chunk_count=1, created_at=float(number))
+        by.save_dense_index("default", np.full((1, 4), number + 1, dtype=np.float32), [("a", Chunk(f"Alpha {number}", 0, 0, 7))], saved)
+        by.save_graph("default", {**GRAPH, "number": number}, saved)
+    index.take_over("default", "v")
+    index.delete_index("default")
+    assert not list((tmp_path / "shared").iterdir())
+    assert _listed(tmp_path) == []
+
+
+def test_a_half_written_file_of_another_installation_stays(tmp_path) -> None:
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "extractions").symlink_to(tmp_path / "shared", target_is_directory=True)
+    enricher = LangExtractEnricher(data_dir=tmp_path)
+    ours, theirs = (tmp_path / "shared" / f".imported 7.json.{by}.tmp" for by in ("aaaaaaaa", "bbbbbbbb"))
+    for path in (ours, theirs):
+        path.write_text("{")
+    enricher._own._list._add(ours.name, "0" * 64)
+    enricher.delete_artifact("imported 7")
+    assert list((tmp_path / "shared").iterdir()) == [theirs]
+    assert _listed(tmp_path) == []
+
+
+def test_a_delete_fails_when_it_cannot_note_what_is_left_on_a_disk_that_is_away(tmp_path, monkeypatch) -> None:
+    shared, away = tmp_path / "shared", tmp_path / "away"
+    with _installation(tmp_path / "a", shared) as (container, _):
+        _write_all_kinds(container, "Alpha")
+        shared.rename(away)
+
+        def full(*_args) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        client = TestClient(app, raise_server_exceptions=False)
+        with monkeypatch.context() as patch:
+            patch.setattr("app.core.persistence._atomic_write_text", full)
+            assert client.delete("/documents").status_code == 500
+        assert client.delete("/documents").status_code == 200  # With room again, the same call writes it down.
+    away.rename(shared)
+    with _installation(tmp_path / "a", shared):
+        assert _files(shared) == {}
 
 
 def test_two_installations_that_log_in_the_same_second_take_two_files(tmp_path, monkeypatch) -> None:
@@ -430,6 +481,8 @@ def test_a_facts_file_that_was_not_written_whole_leaves_nothing(tmp_path, monkey
     with _full_disk(monkeypatch), pytest.raises(OSError):
         facts.persist_artifact(GONE, FACTS)
     assert list(folder.iterdir()) == []
+    if linked:  # As a save does it. A name that isn't in the list can be another installation's.
+        facts._own._list._add(f".{GONE}.json.abcdefgh.tmp", "0" * 64)
     (folder / f".{GONE}.json.abcdefgh.tmp").write_text("half")
     (folder / f".{GONE}.json.notes.tmp").write_text("")
     facts.delete_artifact(GONE)

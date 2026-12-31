@@ -1060,6 +1060,14 @@ class IndexPersistence:
     def _tokenized_path(self, index_name: str) -> Path:
         return self._base_path / f"{index_name}_tokenized.json"
 
+    def _parts(self, index_name: str) -> dict[Path, list[Path]]:
+        """Each metadata file with the files that it is about."""
+        return {
+            self._metadata_path(index_name): [self._embeddings_path(index_name), self._chunks_path(index_name)],
+            self._metadata_path(f"{index_name}_graph"): [self._base_path / f"{index_name}_graph.json"],
+            self._metadata_path(f"{index_name}_trees"): [self._base_path / f"{index_name}_trees.json"],
+        }
+
     def _legacy_sparse_paths(self, index_name: str) -> tuple[Path, ...]:
         return (
             self._bm25_path(index_name),
@@ -1098,11 +1106,15 @@ class IndexPersistence:
         """An index that was loaded fits the documents stored here, so its files are this installation's."""
         if not is_linked(self._base_path):
             return
-        for path in (self._metadata_path(index_name + part) for part in ("", "_graph", "_trees")):
+        for path, files in self._parts(index_name).items():
             try:
                 text = path.read_bytes()
                 if decode_json(text)["corpus_version"] == corpus_version and not self._own.holds(path):
+                    for file in filter(plain_file, files):  # The list can still have what an earlier save wrote there.
+                        self._own.note(file.name, file)
+                        self._own.written(file.name)
                     self._own.note(path.name, text)
+                    self._own.written(path.name)
             except INVALID_DATA_ERRORS:
                 continue
 
@@ -1266,12 +1278,8 @@ class IndexPersistence:
 
     def delete_index(self, index_name: str, marked: bool = False) -> None:
         """Delete all files for an index. In a linked folder only the parts that this installation saved or loaded last."""
-        parts = {
-            self._metadata_path(index_name): [
-                self._embeddings_path(index_name), self._chunks_path(index_name), *self._legacy_sparse_paths(index_name)],
-            self._metadata_path(f"{index_name}_graph"): [self._base_path / f"{index_name}_graph.json"],
-            self._metadata_path(f"{index_name}_trees"): [self._base_path / f"{index_name}_trees.json"],
-        }
+        parts = self._parts(index_name)
+        parts[self._metadata_path(index_name)] += self._legacy_sparse_paths(index_name)
         if is_away(self._base_path):
             self._own.mark(path.name for metadata, files in parts.items() for path in (metadata, *files))
             return
@@ -1295,7 +1303,11 @@ class IndexPersistence:
             try:
                 return not linked or self._own.holds(path, "-" if marked else "+-", strict=True)
             except OSError as exc:  # A later start tries again. This one goes on, because a new index takes the place of these files.
-                self._own.mark([path.name], type(exc).__name__)
+                nonlocal first
+                try:
+                    self._own.mark([path.name], type(exc).__name__)
+                except OSError as unmarked:
+                    first = first or unmarked
                 return False
 
         noted = self._own.names()

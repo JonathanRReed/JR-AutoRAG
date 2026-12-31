@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -376,16 +377,23 @@ class RAGDecisionLogger:
         that time or earlier. Files whose names carry no timestamp are left out.
         """
         with self._lock:
-            old: list[Path] = []
-            for path in self.log_dir.glob("*.jsonl"):
-                flushed = _flushed_at(path)
-                if flushed is not None and flushed < cutoff and self._is_ours(path):
-                    old.append(path)
-            return old
+            old = [path for path in self.log_dir.glob("*.jsonl") if (flushed := _flushed_at(path)) is not None and flushed < cutoff]
+            stays = self._not_ours(old)
+            say_what_stays(self.log_dir, (path.name for path in stays))
+            return [path for path in old if path not in stays]
 
-    def _is_ours(self, path: Path) -> bool:
+    def _not_ours(self, logs: Iterable[Path]) -> list[Path]:
         """In a linked folder, another installation can have files with such names."""
-        return not is_linked(self.log_dir) or self._own.holds(path)
+        return [path for path in logs if not self._own.holds(path)] if is_linked(self.log_dir) else []
+
+    def what_stays(self) -> str | None:
+        """One sentence for whoever deleted documents, about logs in a linked folder that are in no list."""
+        with self._lock:
+            count = len(self._not_ours(path for path in self.log_dir.glob("*.jsonl") if _flushed_at(path) is not None))
+        if not count:
+            return None
+        return (f"{count} log file{'s' if count > 1 else ''} with questions stayed in {self.log_dir.name}. That folder is a link, "
+                "and the app can't tell whether this installation wrote them. Delete them there if they're yours.")
 
     def clear(self) -> int:
         """Drop the unflushed entries and delete every log file this logger wrote.
