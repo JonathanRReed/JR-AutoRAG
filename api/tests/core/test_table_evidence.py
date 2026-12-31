@@ -262,6 +262,18 @@ def test_a_table_right_below_another_does_not_borrow_its_heading():
     assert [(row.section, row.cells[0]) for row in read_rows(TableRows(text, len(text)), set())] == [("", "Car"), ("Boats", "Ferry"), ("Boats", "Tug")]
 
 
+def test_a_row_of_equal_numbers_is_not_a_section():
+    assert lookup("Trips on route 3?", "Route | Trips\n2 | 2\n3 | 8") == ["Route | Trips", "3 | 8"]
+    assert lookup("Trips on route 2?", "Route | Trips\n2 | 2\n3 | 8") == ["Route | Trips", "2 | 2"]
+    merged = "Month | Homes | Shops\n2024 | 2024 | 2024\nMay | 5 | 8\n2025 | 2025 | 2025\nMay | 6 | 7"
+    assert lookup("Homes in May 2025?", merged) == ["Month | Homes | Shops", "May | 6 | 7"]
+
+
+def test_every_requested_name_after_a_code_is_found():
+    text = "Id | City | Ferries\n01 | North Bay | 78\n02 | River | 9\n03 | Oak | 4"
+    assert lookup("Ferries at North Bay and River?", text) == ["Id | City | Ferries", "01 | North Bay | 78", "02 | River | 9"]
+
+
 def test_the_same_row_of_two_tables_goes_in_unless_the_title_decides():
     text = "\n\n".join(f"{name}\nMonth | Homes | Shops\nYear 2024\nMay | {n} | 8\nJune | 5 | 9\nYear 2025\nMay | {n + 1} | 7\nJune | 4 | 3"
                          for n, name in ((10, "Sales of power to customers (GWh)"), (20, "Revenue from sales of power to customers ($m)")))

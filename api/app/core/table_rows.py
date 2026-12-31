@@ -107,6 +107,9 @@ def read_rows(table: TableRows, continuations: set[int], start: int = 0, *, comm
             continue
         filled = set(filter(None, cells))
         label = next(iter(filled)) if len(filled) == 1 else ""
+        # A merged heading repeats its words or its year. Other equal numbers are a row of figures.
+        if cells.count(label) > 1 and re.fullmatch(r"\W*\d[\d.,\s]*\W*", label) and not _YEAR.fullmatch(label):
+            label = ""
         if (head and label and not _prose(label) and re.fullmatch(r"[\w ()/.,&'%-]+:?", label)
                 and any(ch.isalnum() for ch in label)):
             if rows:

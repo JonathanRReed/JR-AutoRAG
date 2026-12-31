@@ -33,6 +33,7 @@ class _Match:
     section: set[str]
     title: set[str]
     attributes: set[str]
+    names: list[set[str]]
 
 
 def _best(matches: list[_Match], counts: Counter, total: int, terms: set[str]) -> list[_Match]:
@@ -60,14 +61,17 @@ def _best(matches: list[_Match], counts: Counter, total: int, terms: set[str]) -
         if len(others) >= 3 and not first.title.difference(*(m.title for m in others)):
             return []
     chosen = [first]
-    covered = (first.name & terms) | first.section | first.columns
+    covered = (first.name & terms) | first.attributes | first.section | first.columns
     for m in matches[1:]:
         if m.row.heading is not first.row.heading:
             continue
-        if score(m) != best and not (m.name <= terms and m.name - covered and m.section == first.section):
+        # Both rows must take their name from the first column, or both from a later one.
+        same = bool(m.name & terms) == bool(first.name & terms)
+        asked = [n for n in m.names if same and n <= terms and n - covered]
+        if score(m) != best and not (asked and m.section == first.section):
             continue
         chosen.append(m)
-        covered.update(m.name)
+        covered.update(m.name, *asked)
         if len(chosen) == 3:
             break
     # Sales and revenue tables can hold the same row and column. Unless the question names a word in the
@@ -123,11 +127,13 @@ def table_evidence(query, chunks, store, screener, scope, tables=None):
             key = _terms(row.cells[0])
             section = _terms(row.section)
             name = key.copy()
+            names = [key]
             # A short code can precede a place name. Numbers in value columns never supply a missing key.
             for cell in row.cells[1:]:
                 if len(cell) > 64 or (_NUMBER.match(cell) and not any(c.isalpha() for c in cell)):
                     break
-                name.update(_terms(cell))
+                names.append(_terms(cell))
+                name.update(names[-1])
             overlap = ((name | section) & terms) | columns | title
             total += 1
             counts.update(overlap)
@@ -139,7 +145,8 @@ def table_evidence(query, chunks, store, screener, scope, tables=None):
             identifiers = section | key if key & terms else section
             if numbers and any(_NUMERIC.fullmatch(t) and t not in numbers for t in identifiers):
                 continue
-            matches.append(_Match(doc, current[2], row, key, columns, section & terms, title, name & terms))
+            matches.append(_Match(doc, current[2], row, key, columns, section & terms, title, name & terms,
+                                  names[:1] if key & terms else names[1:]))
 
     results = []
     for match in _best(matches, counts, total, terms):
