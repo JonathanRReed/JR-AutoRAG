@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -225,9 +226,8 @@ def test_existing_database_with_forged_trust_and_scan_opens_unverified_and_is_re
     assert sorted(recording_detector) == sorted([DIRECTED_TEXT, PLAIN_TEXT])
     assert all(a.withheld and a.trust_level == "unverified" for a in assessments.values())
 
-    marker = sqlite3.connect(path).execute(
-        "SELECT COUNT(*) FROM meta WHERE key = 'authority_metadata_cleanup_v1'"
-    ).fetchone()[0]
+    with closing(sqlite3.connect(path)) as conn:
+        marker = conn.execute("SELECT COUNT(*) FROM meta WHERE key = 'authority_metadata_cleanup_v1'").fetchone()[0]
     assert marker == 1
 
 

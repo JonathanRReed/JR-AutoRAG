@@ -142,7 +142,9 @@ def server(tmp_path_factory):
         shelf = _shelf(tmp_path_factory.mktemp("server"))
         yield shelf
         app.dependency_overrides.pop(get_container, None)
+        shelf.container.exam.close()
         shelf.container.close()
+        shelf.container.document_store.close()
 
 
 @pytest.fixture

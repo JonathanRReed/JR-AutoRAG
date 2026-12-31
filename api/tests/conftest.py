@@ -6,6 +6,9 @@ import ctypes
 import os
 import sys
 import tempfile
+import weakref
+from contextlib import ExitStack
+from functools import wraps
 from pathlib import Path
 
 try:
@@ -37,6 +40,45 @@ _run_dir = tempfile.TemporaryDirectory(prefix="jr-", dir="/tmp" if os.path.isdir
 os.environ["JR_AGENT_RUN_DIR"] = _run_dir.name
 
 import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _close_test_services():
+    """Tests often build services without running the app's shutdown sequence."""
+    from app import services, state
+    from app.core import paths, persistence
+    from app.core.autotune.store import ExamStore
+    from app.core.documents import DocumentStore
+
+    def track(cls):
+        init = cls.__init__
+
+        @wraps(init)
+        def open_for_test(instance, *args, **kwargs):
+            init(instance, *args, **kwargs)
+            if cls is services.ServiceContainer:
+                # A test can drop the last reference to check that its data directory lapses.
+                containers.append(weakref.ref(instance))
+            else:
+                stores.callback(instance.close)
+
+        patch.setattr(cls, "__init__", open_for_test)
+
+    containers = []
+    with pytest.MonkeyPatch.context() as patch, ExitStack() as stores:
+        # Keep the enclosing fixture's services in place, then restore them even if a test calls monkeypatch.undo().
+        for module, name in (
+            (paths, "_active_dir"), (paths, "_active_owner"), (state, "_orchestrator"),
+            (services, "_container"), (persistence, "_disk_query_cache"), (persistence, "_disk_embedding_cache"),
+        ):
+            patch.setattr(module, name, getattr(module, name))
+        for cls in (services.ServiceContainer, DocumentStore, ExamStore, persistence.DiskCacheBase):
+            track(cls)
+        yield
+        for ref in reversed(containers):
+            if (container := ref()) is not None:
+                container.exam.close()
+                container.close()
 
 
 @pytest.fixture(autouse=True)
