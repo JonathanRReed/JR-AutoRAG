@@ -33,6 +33,7 @@ from .core import (
     TelemetryStore,
 )
 from .core.autotune.exam import Exam
+from .core.document_view import DocumentView, is_masked
 from .core.orchestrator import planner_config_state, restore_planner_config_state
 from .core.paths import configured_data_dir, keep_private, migrate_legacy_files, set_active_data_dir
 from .core.secrets_vault import restore_key_changes
@@ -198,10 +199,16 @@ class ServiceContainer:
         self.retrieval_engine.start_loading(
             build=not index_loaded, on_index_changed=self.orchestrator.sync_derived_from_retriever)
         self.ingest.resume()
+        self.document_view = DocumentView(data_dir / "document_view.json", self.document_store.index_secret)
+        self._prepare_document_view()
 
         # Register orchestrator in global state for traces.py access
         from .state import set_orchestrator
         set_orchestrator(self.orchestrator)
+
+    def _prepare_document_view(self) -> None:
+        if is_masked(self):
+            threading.Thread(target=self.document_view.prepare, args=(self.document_store,), name="document-view", daemon=True).start()
 
     # Keys that are deleted but that the running provider may still hold.
     _keys_half_removed: frozenset[str] = frozenset()
@@ -221,6 +228,7 @@ class ServiceContainer:
         if state.get_orchestrator() is self.orchestrator:
             state.set_orchestrator(None)
         forget_corpus_health_checker()
+        self.document_view.close()
         self.orchestrator.release_artifact_builder()
         for name in ("retrieval_engine", "gatherer", "ingest", "orchestrator"):
             del self.__dict__[name]
@@ -509,6 +517,7 @@ class ServiceContainer:
         self.orchestrator.apply_screening_inputs(previous_screening_policy)
         self.local_first.refresh(cfg)
         self._keys_half_removed = frozenset()
+        self._prepare_document_view()
         return stored
 
     def _config_snapshot(self) -> dict:

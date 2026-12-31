@@ -8,6 +8,7 @@ import json
 import logging
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Coroutine
+from typing import Any
 from datetime import datetime
 
 import anyio
@@ -19,6 +20,7 @@ from starlette.types import Receive, Scope, Send
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
 from ..core.document_acl import get_acl_enforcer, resolve_acl_defaults
+from ..core.document_view import gives_hash
 from ..core.query_mode import QueryMode
 from ..core.telemetry import PipelineStep, pipeline_step_to_public_dict, trace_to_public_dict
 from ..schemas.query import (
@@ -457,6 +459,15 @@ def _check_conversation_id(payload: QueryRequest) -> None:
         raise HTTPException(status_code=422, detail=error)
 
 
+def without_hashes(result: dict[str, Any], container: ServiceContainer, request: Request) -> dict[str, Any]:
+    """The answer without the hashes of stored texts, for a caller who doesn't get them."""
+    if gives_hash(container, request):
+        return result
+    kept = {key: [{name: value for name, value in source.items() if name != "content_sha256"} for source in result[key]]
+            for key in ("withheld_sources", "flagged_sources") if result.get(key)}
+    return {**result, **kept}
+
+
 def _history(payload: QueryRequest) -> list[dict] | None:
     """The request's history as plain dicts, proofs included; the orchestrator decides what is sent."""
     if payload.history is None:
@@ -493,7 +504,7 @@ async def ask(
     if payload.conversation_id:
         result.setdefault("metrics", {})["conversation_id"] = payload.conversation_id
     record_query(request, result, container.document_store)
-    return QueryResponse(**result)
+    return QueryResponse(**without_hashes(result, container, request))
 
 
 @router.post("/stream")
@@ -571,7 +582,7 @@ async def ask_stream(
         if payload.conversation_id:
             result.setdefault("metrics", {})["conversation_id"] = payload.conversation_id
         record_query(request, result, container.document_store)
-        channel.finish({"type": "result", "data": result})
+        channel.finish({"type": "result", "data": without_hashes(result, container, request)})
 
     return _OwnedEventStreamResponse(channel, run_query)
 

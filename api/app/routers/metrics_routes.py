@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Request
 
 from ..core.audit import AuditAction
 from ..core.corpus_health import get_corpus_health_checker
+from ..core.document_view import names_shown
 from ..core.model_roles import RECOMMENDED_MODELS, Role
 from ..core.preset_metrics import get_preset_metrics_tracker
 from ..core.retrieval_quality import get_retrieval_quality_gates
@@ -81,7 +82,7 @@ def get_corpus_health(container: ServiceContainer = Depends(get_container)):
     """
     checker = get_corpus_health_checker(container.retrieval_engine)
     report = checker.generate_report()
-    return report.to_dict()
+    return names_shown(container, report.to_dict())
 
 
 @router.get("/corpus/stats")
@@ -89,7 +90,7 @@ def get_corpus_stats(container: ServiceContainer = Depends(get_container)):
     """Get basic corpus statistics."""
     checker = get_corpus_health_checker(container.retrieval_engine)
     stats = checker.get_stats()
-    return stats.to_dict()
+    return names_shown(container, stats.to_dict())
 
 
 @router.get("/quality/gates")

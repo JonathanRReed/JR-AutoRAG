@@ -19,7 +19,7 @@ from ..core.auth import get_auth
 from ..core.cache import get_cache_manager
 from ..core.decision_logger import get_decision_logger
 from ..core.document_acl import get_acl_enforcer, get_acl_store, resolve_acl_defaults
-from ..core.document_parser import build_preview_from_document_metadata
+from ..core.document_view import gives_hash, is_masked, may_verify, preview_of, shown, texts_of
 from ..core.documents import (
     Document,
     DocumentContentChangedError,
@@ -130,6 +130,8 @@ def _forget_derived_at_once(container: ServiceContainer) -> None:
     however long the ACL removal and the index rebuild then take. A failure
     is logged and not raised: the rebuild step forgets again and reports it.
     """
+    if (view := getattr(container, "document_view", None)) is not None:
+        view.forget_deleted(doc.id for doc in container.document_store.list())
     try:
         container.orchestrator.forget_derived_artifacts()
     except Exception:
@@ -246,15 +248,18 @@ def _record_ingest(request: Request, result, existing: Document | None, *, sourc
     })
 
 
-def _document_out(doc: Document, trust: TrustRecord | None, passages: int | None, seal: Seal | None = None) -> DocumentOut:
+def _document_out(
+    doc: Document, trust: TrustRecord | None, passages: int | None, seal: Seal | None = None, *, view: Document | None = None, with_hash: bool = True
+) -> DocumentOut:
+    view = view or doc
     digest = content_sha256(doc.text)
     return DocumentOut(
         id=doc.id,
-        title=doc.title,
-        text=doc.text,
-        metadata=doc.metadata,
+        title=view.title,
+        text=view.text,
+        metadata=view.metadata,
         trust_level=effective_trust(doc, trust),
-        content_sha256=digest,
+        content_sha256=digest if with_hash or view.text == doc.text else "",
         citation_version=seal.version(seal.document(doc.id), digest) if seal else "",
         chunk_count=passages,
     )
@@ -287,13 +292,16 @@ def list_documents(
     passages = Counter(doc_id for doc_id, _ in container.retrieval_engine.get_chunk_records())
     index_secret = getattr(container.document_store, "index_secret", None)
     seal = Seal(index_secret()) if index_secret is not None else None
-    auth_enabled = get_auth().require_auth()
-    if not auth_enabled:
-        return [_document_out(doc, trust.get(doc.id), passages.get(doc.id), seal) for doc in docs]
+    masked, with_hash = is_masked(container), gives_hash(container, request)
+    if (view := getattr(container, "document_view", None)) is not None:
+        view.forget_others(doc.id for doc in docs)
 
-    scopes = getattr(request.state, "scopes", [])
-    if "admin" in scopes:
-        return [_document_out(doc, trust.get(doc.id), passages.get(doc.id), seal) for doc in docs]
+    def out(documents: list[Document]) -> list[DocumentOut]:
+        return [_document_out(doc, trust.get(doc.id), passages.get(doc.id), seal, view=shown(container, doc, masked), with_hash=with_hash) for doc in documents]
+
+    auth_enabled = get_auth().require_auth()
+    if not auth_enabled or "admin" in getattr(request.state, "scopes", []):
+        return out(docs)
 
     default_public, _ = resolve_acl_defaults(auth_enabled)
     enforcer = get_acl_enforcer(default_public=default_public)
@@ -310,7 +318,7 @@ def list_documents(
             allowed_docs = [
                 doc for doc in allowed_docs if container.document_store.get(doc.id) is not None
             ]
-    return [_document_out(doc, trust.get(doc.id), passages.get(doc.id), seal) for doc in allowed_docs]
+    return out(allowed_docs)
 
 
 @router.get("/unread", response_model=list[str])
@@ -333,10 +341,12 @@ def get_document_preview(
     # may have passed on "no ACL".
     if container.document_store.get(document_id) is None:
         raise HTTPException(status_code=404, detail="Document not found")
-    payload = build_preview_from_document_metadata(doc.metadata, doc.text)
+    masked = is_masked(container)
+    view = shown(container, doc, masked)
+    payload = preview_of(doc, view, masked)
     return DocumentPreviewResponse(
         document_id=doc.id,
-        title=doc.title,
+        title=view.title,
         parser_provider=str(payload.get("parser_provider", "native")),
         parser_engine=str(payload.get("parser_engine", "stored-text")),
         confidence=float(payload.get("confidence", 0.0) or 0.0),
@@ -405,7 +415,8 @@ def get_document_span(
         memory = PIIValueMemory(
             detector=_SingleFullTextDetector(detector, full_text, full_detection)
         )
-        memory.register(full_text, title)
+        memory.register(full_text, title, *texts_of(doc))
+        full_matches += memory.find(full_text)
         title, title_changed = redact_text(title, detector=detector, memory=memory)
         before, before_changed = _redact_span_slice(
             full_text, window_start, clamped_start, full_matches, detector, memory
@@ -528,7 +539,7 @@ def set_document_trust(
     is replaced between this request reading it and the write, nothing is
     written and the response is 409.
     """
-    if get_auth().require_auth() and "admin" not in getattr(request.state, "scopes", []):
+    if not may_verify(request):
         raise HTTPException(status_code=403, detail="Admin scope required to change document trust")
     provided_digest = (payload.content_sha256 or "").strip()
     if payload.trust_level == "verified" and not provided_digest:
@@ -565,7 +576,7 @@ def set_document_trust(
     _emit_document_change_event("trust_change", {"document_id": document_id, "trust_level": new_level})
     return DocumentTrustOut(
         document_id=document_id,
-        title=current.title,
+        title=shown(container, current, is_masked(container)).title,
         trust_level=new_level,
         content_sha256=record.content_sha256,
     )

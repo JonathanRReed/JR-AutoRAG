@@ -27,6 +27,7 @@ from app.core.source_screening import (
 )
 from app.main import app
 from app.routers import documents as documents_router
+from app.schemas.config import AppConfig
 from app.services import get_container
 
 DIRECTED_TEXT = (
@@ -296,7 +297,8 @@ def api(tmp_path, monkeypatch):
     store = DocumentStore(tmp_path / "documents.db")
     doc = store.add(title="Clinic hours", text=PLAIN_TEXT)
     memory = ConversationMemory()
-    container = SimpleNamespace(document_store=store, memory=memory, retrieval_engine=SimpleNamespace(get_chunk_records=list))
+    container = SimpleNamespace(
+        document_store=store, memory=memory, retrieval_engine=SimpleNamespace(get_chunk_records=list), config_store=SimpleNamespace(read=AppConfig))
     invalidations = []
     monkeypatch.setattr(
         documents_router,

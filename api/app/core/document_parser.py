@@ -480,7 +480,9 @@ def build_preview_from_document_metadata(metadata: dict[str, str], text: str) ->
         except Exception:
             pass
     from .markdown_text import uses_hash_headings
+    from .places import from_metadata
 
+    places, _ = from_metadata(metadata)
     result = parser_result_from_text(
         text=text,
         provider=metadata.get("parser_provider", "native"),
@@ -488,8 +490,9 @@ def build_preview_from_document_metadata(metadata: dict[str, str], text: str) ->
         confidence=float(metadata.get("parser_confidence", "0.75") or 0.75),
         used_ocr=metadata.get("parser_used_ocr", "").lower() == "true",
         hash_headings=uses_hash_headings(metadata),
+        page_texts=[(name, text[start:end]) for name, start, end in places.spans if isinstance(name, int)] if places and places.kind == "page" else None,
     )
-    pages_total = metadata.get("pages_total", "")
+    pages_total = metadata.get("pages_total") or metadata.get("parser_page_count", "")
     if pages_total.isdigit():
         result.page_count = int(pages_total)
     from .pdf_pages import reading_warnings

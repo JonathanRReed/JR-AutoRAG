@@ -40,6 +40,8 @@ Results that fit equally well now come in the order of their file names. So it m
 
 This holds for shelves and for documents in the app. A shelf that masks personal data is held back until the next `shelf update`, which reads some of its files again. Shelves that keep personal data stay as they are. In the app it also holds for the documents that are already there. To be sure that everything in one of those is masked, delete it and add it again.
 
+The document view masks personal data where original pages are not shown.
+
 ### You can release a file that a shelf holds back
 
 Screening holds back some harmless files. `jr-autorag shelf held NAME` now lists them. With a file behind it, the command shows every sentence that holds the file back and the text around it. Then you can release that one file. If not all of it can be shown, the file stays held back. `shelf hold-file` takes a release back.
