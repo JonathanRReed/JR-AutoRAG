@@ -19,7 +19,7 @@ from ..core.auth import get_auth
 from ..core.cache import get_cache_manager
 from ..core.decision_logger import get_decision_logger
 from ..core.document_acl import get_acl_enforcer, get_acl_store, resolve_acl_defaults
-from ..core.document_view import gives_hash, is_masked, may_verify, preview_of, shown
+from ..core.document_view import gives_hash, is_masked, may_verify, preview_of, shown, texts_of
 from ..core.documents import (
     Document,
     DocumentContentChangedError,
@@ -131,7 +131,7 @@ def _forget_derived_at_once(container: ServiceContainer) -> None:
     is logged and not raised: the rebuild step forgets again and reports it.
     """
     if (view := getattr(container, "document_view", None)) is not None:
-        view.forget_others(doc.id for doc in container.document_store.list())
+        view.forget_deleted(doc.id for doc in container.document_store.list())
     try:
         container.orchestrator.forget_derived_artifacts()
     except Exception:
@@ -415,7 +415,8 @@ def get_document_span(
         memory = PIIValueMemory(
             detector=_SingleFullTextDetector(detector, full_text, full_detection)
         )
-        memory.register(full_text, title)
+        memory.register(full_text, title, *texts_of(doc))
+        full_matches += memory.find(full_text)
         title, title_changed = redact_text(title, detector=detector, memory=memory)
         before, before_changed = _redact_span_slice(
             full_text, window_start, clamped_start, full_matches, detector, memory

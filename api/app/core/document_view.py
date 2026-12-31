@@ -112,8 +112,8 @@ def _masked_at(texts: list[str], places: Masks) -> list[str]:
     return masked
 
 
-def _masked(document: Document, places: Masks | None = None) -> tuple[Document, Masks]:
-    """The masked document, and where its masks are. With ``places`` from an earlier time nothing is searched."""
+def _whole(document: Document) -> list[Any]:
+    """Everything the document view shows of a document: title, text, and the names and values of its metadata."""
     # The hashes of the text and of the file are left out, see ``gives_hash``.
     metadata: dict[str, Any] = {}
     left_out = _left_out(document)
@@ -126,7 +126,17 @@ def _masked(document: Document, places: Masks | None = None) -> tuple[Document, 
             except (TypeError, ValueError):
                 pass
         metadata[key] = value
-    whole = [document.title, document.text, list(metadata), list(metadata.values())]
+    return [document.title, document.text, list(metadata), list(metadata.values())]
+
+
+def texts_of(document: Document) -> list[str]:
+    """The texts the document view searches together. A value found in one of them is masked in all."""
+    return _to_mask(_whole(document))
+
+
+def _masked(document: Document, places: Masks | None = None) -> tuple[Document, Masks]:
+    """The masked document, and where its masks are. With ``places`` from an earlier time nothing is searched."""
+    whole = _whole(document)
     texts = _to_mask(whole)
     masked = mask_texts(*texts, stored=True) if places is None else _masked_at(texts, places)
     title, text, names, values = _with_masks(whole, masked)
@@ -184,12 +194,23 @@ class DocumentView:
                 del self._places[gone]
                 self._changed = True
 
+    def forget_deleted(self, ids: Iterable[str]) -> None:
+        """Keep only these documents, in the file too."""
+        with self._lock:
+            self._read_file()
+        self.forget_others(ids)
+        self._save()
+
+    def _read_file(self) -> None:
+        if not self._read and self._path is not None:
+            self._places, self._read = self._load(self._path), True
+
     def _masked(self, document: Document, rules: str) -> Document:
         if self._path is None or self._secret is None:
             return _masked(document)[0]
-        if not self._read:
-            self._places, self._read = self._load(self._path), True
-        key = self._sign(json.dumps([document.title, document.text, document.metadata, rules, _LAYOUT], sort_keys=True))
+        self._read_file()
+        # Not sorted: the masks are counted in the order of the metadata.
+        key = self._sign(json.dumps([document.title, document.text, document.metadata, rules, _LAYOUT]))
         known = self._places.get(document.id)
         shown, places = _masked(document, known[1] if known and known[0] == key else None)
         if not known or known[0] != key:
@@ -219,11 +240,11 @@ class DocumentView:
             if not self._changed or self._path is None:
                 return
             text = json.dumps(self._places, separators=(",", ":"))
-            self._changed = False
-        try:
-            _atomic_write_text(self._path, f"{self._sign(text)}\n{text}")
-        except OSError:
-            logger.warning("%s could not be written, so the next start searches the documents again", self._path)
+            try:
+                _atomic_write_text(self._path, f"{self._sign(text)}\n{text}")
+                self._changed = False
+            except OSError:
+                logger.warning("%s could not be written, so the next start searches the documents again", self._path)
 
 
 def shown(container: Any, document: Document, masked: bool) -> Document:

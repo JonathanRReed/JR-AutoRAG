@@ -6,6 +6,7 @@ All values are made up.
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -254,6 +255,20 @@ def _paper(client, headers=None) -> dict:
     return next(row for row in client.get("/documents", headers=headers).json() if row["id"] == "paper")
 
 
+def test_a_span_hides_every_letter_that_the_list_hides(server) -> None:
+    text = f"She was born on 03/14/1981. Call {PHONE}. The date 03/14/1981 stands here again, and so does 07/22/1979."
+    server.container.document_store.upsert(Document("dates", "Dates", text, {"note": "born 07/22/1979"}))
+    try:
+        listed = next(row for row in server.client.get("/documents", headers=GUEST).json() if row["id"] == "dates")["text"]
+        assert listed.count("█") == 3 * len("03/14/1981") + len(PHONE)
+        places = {at for run in re.finditer("█+", listed) for at in (run.start() - 1, run.start(), run.start() + 4, run.end() - 1, run.end())}
+        for at in sorted(places):  # Not all letters, because the server limits the requests.
+            span = server.client.get(f"/documents/dates/span?start_char={at}&end_char={at + 1}&context_chars=0", headers=GUEST).json()
+            assert ("_REDACTED]" in span["text"]) is (listed[at] == "█"), (at, span["text"])
+    finally:
+        server.container.document_store.delete("dates")
+
+
 def test_a_hash_of_the_stored_text_goes_only_to_who_may_verify(server) -> None:
     from app.routers.evaluation import _audit_shown
     from app.routers.query import without_hashes
@@ -437,3 +452,20 @@ def test_only_what_changed_is_searched_again(saved, monkeypatch) -> None:
     monkeypatch.setattr(document_view, "masking_rules", lambda: "other rules")
     saved.new().prepare(saved.store)
     assert searched == ["Plain", "Plain"]
+
+
+def test_saved_places_do_not_fit_metadata_in_another_order(saved) -> None:
+    note = "The office is closed on Sundays, and on every holiday."
+    saved.store.upsert(Document("order", "Order", "Nothing.", {"note": note, "sender": EMAIL}))
+    saved.new().prepare(saved.store)
+    kept = saved.store.get("order")
+    turned = Document(kept.id, kept.title, kept.text, dict(reversed(kept.metadata.items())))
+    shown = saved.new().masked(turned).metadata
+    assert (shown["sender"], shown["note"]) == ("█" * len(EMAIL), note)
+
+
+def test_the_saved_file_forgets_a_deleted_document_at_once(saved) -> None:
+    for view, gone, left in ((saved.first, "paper", ["plain"]), (saved.new(), "plain", [])):
+        saved.store.delete(gone)
+        view.forget_deleted(document.id for document in saved.store.list())
+        assert list(json.loads(saved.path.read_text().split("\n", 1)[1])) == left
