@@ -240,7 +240,7 @@ def _take_back(terminal: Terminal, shelf: Shelf, name: str) -> int:
         terminal.say(f"This could not be noted in {log_of(shelf)}, so a line is missing there.")
     try:
         state = put(shelf, facts, terminal.say)
-    except (ShelfError, OSError):
+    except (ShelfError, OSError, ValueError):  # The last is from the index, for example on a full disk.
         state = ""
     if state and state != WITHHELD:
         terminal.say("Screening finds nothing in it any more, so it is on the shelf without a release.")
