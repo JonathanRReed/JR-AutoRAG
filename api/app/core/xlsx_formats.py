@@ -17,6 +17,7 @@ _CONDITION = re.compile(r'\[(<=|>=|<>|=|<|>)([+-]?(?:\d+\.?\d*|\.\d+)(?:[Ee][+-]
 _COMPARE = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge, "=": operator.eq, "<>": operator.ne}
 _ELAPSED = re.compile(r"\[(?:hh?|mm?|ss?|ช|น|ท)\]", re.I)
 _DATE = re.compile(r"(?:[ymdhsegbว ดปชนท年月日時时分秒년월일시분초]|am/pm|a/p|[12:/.,\-]|\.0+)+", re.I)
+_PRINTED_MINUS = re.compile(r"^\s*[-−–]\s*|[-−–]\s*$")  # In quotes or escaped; a bare one is left out.
 _NUMBER = re.compile(r"[#0?,]+(?:\.[#0?]*,*)?|\.[#0?]+,*")
 
 
@@ -77,7 +78,8 @@ def _section(tokens: list[str]) -> _Section:
 
     if elapsed:
         return _Section(date="elapsed", condition=condition)
-    if _DATE.fullmatch(bare) and any(c.isalpha() for c in bare):
+    # Without a place for a digit, these letters can only be a date, whatever stands between them.
+    if _DATE.fullmatch(bare) and any(c.isalpha() for c in bare) or not pattern and re.search("[ymdhs]", bare, re.I):
         clock = re.search("[hsชนท]", bare, re.I) and not re.search("[ydปว]", bare, re.I)
         return _Section(date="time" if clock else "date", condition=condition)
     if not pattern.strip("?"):
@@ -187,4 +189,6 @@ def display(part: _Section, number: int | float, epoch: datetime.datetime):
         shown = format(value, ",f" if part.grouped else "f")
         if "." in shown:
             shown = shown.rstrip("0").rstrip(".")
-    return ("-" if number < 0 else "") + part.prefix + shown + part.suffix
+    if number < 0:  # The format can print the sign itself. Some print it after the number.
+        return "-" + _PRINTED_MINUS.sub("", part.prefix) + shown + _PRINTED_MINUS.sub("", part.suffix)
+    return part.prefix + shown + part.suffix

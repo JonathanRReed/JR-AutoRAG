@@ -205,6 +205,7 @@ def _shown(value, code, *, mac=False):
     ("yyyy-mm-dd", 0, True, "1904-01-01"),
     ('yyyy年m月d日', 1, True, "1904-01-02"),
     ("yyyy-mm-dd", 60, False, "1900-02-29"),
+    *((code, 44999, False, "2023-03-14") for code in ("mm/dd/yyyy (ddd)", "mmm'yy", "(yyyy)", r"yyyy\Qq")),
     ("[Red]0*m", 22, True, "22"),
     ('0" days; [h]"', 22, False, "22 days; [h]"),
     ("0.00E+00", 22, False, "22"),
@@ -242,6 +243,7 @@ def test_xlsx_scales_and_units(code, shown) -> None:
 
 @pytest.mark.parametrize("code, shown", [
     (r"0;\(0\)", "-5"), ("0;[Red](0)", "-5"), ("0%;[Red](0)", "-5"), ("0;[Red]($0)", "-$5"), (42, "-$5"),
+    ('0.00;"-"0.00', "-5"), (r"0.00;\-0.00", "-5"), (r'"$"0.00;\-"$"0.00', "-$5"), ('0;"-$"0', "-$5"), ('0;"– "0" kg"', "-5 kg"), ('0;0"-"', "-5"),
 ])
 def test_xlsx_negatives_keep_the_sign(code, shown) -> None:
     assert _shown(-5, code) == shown
