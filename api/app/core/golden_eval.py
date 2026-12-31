@@ -22,6 +22,7 @@ import asyncio
 
 from .answer_confidence import CAPPED_BY_NO_GENERATOR
 from .config_snapshot import get_tool_versions
+from .hybrid_retrieval import IndexNotReady
 from .paths import data_path
 from .persistence import _atomic_write_text, read_saved_json
 from .telemetry import NO_PROVIDER_MESSAGE, is_provider_error_answer
@@ -578,6 +579,8 @@ class GoldenSetEvaluator:
             case_start = time.perf_counter()
 
             response = await orchestrator.answer(case.question)
+            if (response.get("metrics") or {}).get("mode") == "index_rebuilding":
+                raise IndexNotReady
 
             case_duration = (time.perf_counter() - case_start) * 1000
 

@@ -70,7 +70,7 @@ HOLDS_NONE = {
     "GET /config", "PUT /config", "GET /config/provider-keys", "DELETE /config/provider-keys/{name}", "POST /config/models", "POST /config/models/status",
     "GET /config/scan-reader", "GET /config/policy", "GET /config/recommendations", "POST /config/models/download", "POST /config/models/delete",
     "GET /config/presets", "GET /config/presets/active", "POST /config/presets/{preset_name}",
-    "GET /documents/unread", "DELETE /documents/{document_id}", "DELETE /documents", "POST /query/cancel",
+    "GET /documents/unread", "GET /documents/preparing", "DELETE /documents/{document_id}", "DELETE /documents", "POST /query/cancel",
     "POST /evaluation/golden-sets", "GET /evaluation/golden-sets", "POST /evaluation/golden-sets/builtins", "DELETE /evaluation/golden-sets/{set_name}",
     "GET /evaluation/runs", "DELETE /evaluation/runs/{run_id}", "GET /evaluation/runs/{run_id}/compare/{other_run_id}",
     "POST /evaluation/gates/{set_name}", "POST /experiments/pipeline", "GET /exam", "POST /exam/build", "POST /exam/run", "GET /exam/job", "POST /exam/job/cancel", "DELETE /exam/questions/{question_id}", "GET /exam/runs",

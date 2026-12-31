@@ -31,6 +31,7 @@ from .binary_vector_store import (
 )
 from .bq_retrieval import BQRetrievalConfig, RetrievalDebug, RetrievalModeV2, RetrievalTimings
 from .chunking import Chunk
+from .document_view import DocumentView
 from .documents import Document
 from .hybrid_retrieval import (
     DEFAULT_INDEX_DIR,
@@ -69,8 +70,9 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         bq_enabled: bool = False,
         persist_path: str | Path | None = DEFAULT_INDEX_DIR,
         load_models: bool = True,
+        document_view: DocumentView | None = None,
     ) -> None:
-        super().__init__(documents, config=config, persist_path=persist_path, load_models=load_models)
+        super().__init__(documents, config=config, persist_path=persist_path, load_models=load_models, document_view=document_view)
         self._bq_config = bq_config or BQRetrievalConfig(default_mode=RetrievalModeV2.FLOAT32)
         self._bq_enabled = bool(bq_enabled) or self._bq_config.default_mode == RetrievalModeV2.BINARY
         self._bq_store: MilvusVectorStore | None = None
@@ -81,7 +83,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         self._bq_bits_key: tuple[int, int, str, bool] | None = None
         self._bq_bits_matrix: np.ndarray | None = None
 
-    def reconfigure(self, config: HybridConfig, rebuild: bool | None = None) -> bool:
+    def reconfigure(self, config: HybridConfig, rebuild: bool | None = None, later: bool = False) -> bool:
         with self._mutating_index():
             prev_model = self._bq_config.embedding_model
             prev_bq_state = (
@@ -101,7 +103,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                     self._bq_bits_key = None
                     self._bq_bits_matrix = None
             try:
-                rebuilt = super()._reconfigure(config, rebuild)
+                rebuilt = super()._reconfigure(config, rebuild, later)
             except _ReconfigurationRejected:
                 self._bq_config.embedding_model = prev_model
                 (
@@ -576,7 +578,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
         if not text.strip() or top_k <= 0:
             _last_bq_debug.set(None)
             return []
-        if self._waited_already():
+        if self._waited_already() or self._loader_building:
             return self._give_up()
         give_up = time.monotonic() + WAIT_FOR_FILE
         while True:
@@ -591,7 +593,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                     return self._give_up()
                 continue
             search = question_search.get()
-            if time.monotonic() >= give_up or (search is not None and search.interrupted):
+            if self._loader_building or time.monotonic() >= give_up or (search is not None and search.interrupted):
                 return self._give_up()
 
     async def _query_in_mode(
@@ -960,7 +962,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
                     start_char=int(result.metadata.get("start_char", 0)),
                     end_char=int(result.metadata.get("end_char", 0)),
                     source_document_id=doc.id,
-                    source_digest=digest,
+                    source_digest=self._stored_digest(doc.id, digest),
                 )
             )
 

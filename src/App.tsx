@@ -39,6 +39,7 @@ import { waitUntilRead } from "@/lib/upload-reading";
 import { countOf } from "@/lib/utils";
 import { CutOffUploads } from "@/components/features/CutOffUploads";
 import { OlderIndexNote } from "@/components/features/OlderIndexNote";
+import { PreparingLine, type Preparing } from "@/components/features/PreparingLine";
 import { useMonitoringStream } from "@/lib/use-monitoring-stream";
 import { TrustLabel } from "@/components/features/TrustLabel";
 
@@ -551,6 +552,40 @@ export function App() {
     return () => { controller.abort(); clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [documents]);
+  const [preparing, setPreparing] = useState<Preparing | null>(null);
+  const [settingsSaved, setSettingsSaved] = useState(0);
+  const notReady = queryResult?.not_ready;
+  // Settings can start a new index, and an answer can say that one is being made. Another window can do both, so look again on return.
+  useEffect(() => {
+    if (!isConnected) return;
+    const scope = currentScope();
+    const ended = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    let looking = false;
+    const look = async () => {
+      if (looking) return;
+      looking = true;
+      clearTimeout(timer);
+      let again = true; // After a failed request. The last number stays meanwhile.
+      try {
+        const reply = await scopedFetch(scope, "/documents/preparing",
+          { signal: AbortSignal.any([ended.signal, AbortSignal.timeout(60_000)]) });
+        if (reply.ok || reply.status < 500) { // An older API has no such route.
+          const now: Preparing | null = reply.ok ? await reply.json() : null;
+          if (ended.signal.aborted || !isCurrentScope(scope)) return;
+          again = now?.ready === false || now?.old_files_left === true;
+          setPreparing(again ? now : null);
+        }
+      } catch { /* Try again below. */ }
+      looking = false;
+      if (again && !ended.signal.aborted && isCurrentScope(scope)) timer = setTimeout(look, 2000);
+    };
+    const back = () => void look();
+    window.addEventListener("focus", back);
+    void look();
+    return () => { ended.abort(); clearTimeout(timer); window.removeEventListener("focus", back); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isConnected, settingsSaved, notReady, baseUrl, apiKey]);
   const [ingestTitle, setIngestTitle] = useState("Getting Started");
   const [ingestText, setIngestText] = useState("Paste onboarding doc content here...");
   const [isSavingConfig, setIsSavingConfig] = useState(false);
@@ -1422,6 +1457,7 @@ export function App() {
       // left must not discard the config read of the connection they are on.
       configWrites.current += 1;
       setConfig(updated);
+      setSettingsSaved(count => count + 1);
       // What was read before the save no longer says what is running. Unknown
       // until it is read again, and the posture depends on it too.
       // A server-side override does not change with a save, so the lock it
@@ -2371,6 +2407,7 @@ export function App() {
       const updated = await fetchJson<AppConfig>(scope, `/config/presets/${newPreset}`, { method: "POST" });
       if (!isCurrentScope(scope)) return;
       setConfig(updated);
+      setSettingsSaved(count => count + 1);
       toast({ title: "Preset applied", description: `Switched to ${newPreset.replace("_", " ")}`, variant: "success" });
     } catch (e) {
       if (!isCurrentScope(scope)) return;
@@ -2608,6 +2645,7 @@ export function App() {
                     <div className="min-w-0">
                       <h2 className="font-editorial text-2xl font-medium tracking-tight text-foreground">Library</h2>
                     </div>
+                    <PreparingLine preparing={isConnected ? preparing : null} />
                     {liveWatchers && (
                       <div className="inline-flex items-center gap-2 rounded-full border border-border/70 bg-card px-3 py-1 text-xs text-muted-foreground">
                         <span
@@ -2842,6 +2880,7 @@ export function App() {
                     streamingResult={isCurrentChatQuerying ? streamingResult : null}
                     history={chatHistory}
                     documents={documents}
+                    preparing={isConnected ? preparing : null}
                     selectedDocumentIds={selectedDocumentIds}
                     setSelectedDocumentIds={setSelectedDocumentIds}
                     missingSelectedDocCount={documentSelection.missingCount}

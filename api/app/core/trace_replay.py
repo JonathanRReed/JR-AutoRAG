@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from ..schemas.config import AppConfig
+from .hybrid_retrieval import IndexNotReady
 
 if TYPE_CHECKING:
     from .orchestrator import Orchestrator
@@ -537,6 +538,8 @@ class TraceReplayer:
                 query=query,
                 trace_id=f"replay_{original_trace_id}",
             )
+            if (result.get("metrics") or {}).get("mode") == "index_rebuilding":
+                raise IndexNotReady
 
             new_trace = result.get("trace_bundle", {})
             replay_trace_id = new_trace.get("trace_id", "unknown")

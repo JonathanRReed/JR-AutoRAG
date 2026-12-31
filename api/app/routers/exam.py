@@ -19,6 +19,7 @@ from ..core.autotune.job import Job
 from ..core.autotune.scoring import clusters
 from ..core.autotune.stats import LUCK, SEALED_USES, too_small
 from ..core.autotune.store import Question
+from ..core.hybrid_retrieval import need_whole_index
 from ..schemas.exam import (
     BuildRequest,
     ChangedQuestion,
@@ -166,7 +167,9 @@ def overview(exam: Exam = Depends(get_exam)) -> ExamOverview:
 
 
 @router.post("/build", response_model=JobView, status_code=202)
-def build(payload: BuildRequest, request: Request, exam: Exam = Depends(get_exam)) -> JobView:
+def build(payload: BuildRequest, request: Request, exam: Exam = Depends(get_exam),
+          container: ServiceContainer = Depends(get_container)) -> JobView:
+    need_whole_index(container.retrieval_engine)
     with _told_plainly():
         job = exam.build(payload.target, payload.minutes)
     audit_trail.record(request, AuditAction.EVAL_RUN, {"kind": "exam_build", "job_id": job.id, "target": payload.target})
@@ -174,7 +177,9 @@ def build(payload: BuildRequest, request: Request, exam: Exam = Depends(get_exam
 
 
 @router.post("/run", response_model=JobView, status_code=202)
-def run_exam(payload: RunRequest, request: Request, exam: Exam = Depends(get_exam)) -> JobView:
+def run_exam(payload: RunRequest, request: Request, exam: Exam = Depends(get_exam),
+             container: ServiceContainer = Depends(get_container)) -> JobView:
+    need_whole_index(container.retrieval_engine)
     with _told_plainly():
         job = exam.tune(payload.minutes)
     audit_trail.record(request, AuditAction.EVAL_RUN, {"kind": "exam_tune", "job_id": job.id})

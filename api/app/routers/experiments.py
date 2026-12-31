@@ -16,7 +16,7 @@ from ..core.experiments import (
     improves,
     with_ranking,
 )
-from ..core.hybrid_retrieval import EmbeddingModelPreset
+from ..core.hybrid_retrieval import EmbeddingModelPreset, need_whole_index
 from ..core.question_drafts import draft_questions
 from ..schemas.experiments import (
     ExperimentPromoteResponse,
@@ -71,6 +71,7 @@ async def run_experiment(
     container: ServiceContainer = Depends(get_container),
     store: ExperimentRunStore = Depends(get_experiment_store),
 ):
+    need_whole_index(container.retrieval_engine)
     config = container.config_store.read()
     retrieval = config.retrieval
     if (
@@ -111,6 +112,7 @@ async def run_experiment(
         raise HTTPException(
             504, "Search comparison timed out. Try fewer questions."
         ) from exc
+    need_whole_index(container.retrieval_engine)
     if (
         revision != container.document_store.get_revision()
         or config != container.config_store.read()
@@ -264,6 +266,7 @@ async def run_pipeline_experiment(
 
     from ..core.pipeline_trials import PipelineTrialError, compare_pipelines
 
+    need_whole_index(container.retrieval_engine)
     try:
         return await compare_pipelines(payload, container)
     except PipelineTrialError as exc:

@@ -78,6 +78,7 @@ READ_ONLY_KEY_REACHES = {
     "GET /documents/{document_id}/span",
     "GET /documents/reading",  # only the files this key sent
     "GET /documents/reading/{upload_id}",  # only to the key that sent the file
+    "GET /documents/preparing",  # only how many documents are ready, of all
     "GET /documents/unread",  # only documents this key may read
     "POST /documents/{document_id}/page-search",
     "GET /evaluation/golden-sets",

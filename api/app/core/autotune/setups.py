@@ -98,7 +98,8 @@ class TrialEngine(HybridRetrievalEngine):
 
     def __init__(self, documents: Any, config: HybridConfig, live: HybridRetrievalEngine, reranker: Any) -> None:
         self._borrowed = (live._embedder, reranker)
-        super().__init__(documents, config=config, persist_path="not written, see _get_persistence")
+        super().__init__(documents, config=config, persist_path="not written, see _get_persistence",
+                         document_view=live._masked.view)
 
     def _init_models(self) -> None:
         self._embedder, self._reranker = self._borrowed

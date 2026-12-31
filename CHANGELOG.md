@@ -40,7 +40,13 @@ Results that fit equally well now come in the order of their file names. So it m
 
 This holds for shelves and for documents in the app. A shelf that masks personal data is held back until the next `shelf update`, which reads some of its files again. Shelves that keep personal data stay as they are. In the app it also holds for the documents that are already there. To be sure that everything in one of those is masked, delete it and add it again.
 
-The document view masks personal data where original pages are not shown.
+The document view masks personal data where original pages are not shown. With masking on, search and answers work on the masked text. The first start after the update makes the search index again for that, and so does turning masking on or off. Passages without personal data keep their vectors. When the new index stands, the app deletes the vectors, graphs, document trees and kept answers of the old one. If that fails, for example because the disk is full, the app says so and keeps trying.
+
+The app now opens before a missing index is made, and says how far it is: "Your documents are being prepared: 312 of 1,000." Until the words of all documents are in, questions get this notice, and the API gives the numbers in `not_ready`. After that, questions are answered by words while the search model reads the documents. Evaluations, exams and search comparisons wait until the whole index stands, and answer with status 409 before.
+
+A document that can't be split into passages no longer stops the index. The Library shows the reason beside it, and you can search the others.
+
+For the masks, an underscore and a line break written as `\n` end a number.
 
 ### You can release a file that a shelf holds back
 
