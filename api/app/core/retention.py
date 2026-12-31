@@ -39,6 +39,7 @@ from . import audit as _audit
 from .audit import AuditAction, AuditEntry
 from .cache import get_cache_manager
 from .decision_logger import get_decision_logger
+from .own_files import not_deleted
 from .document_acl import get_acl_store
 from .ingest import _INDEX_LOCK
 from .persistence import get_disk_query_cache
@@ -254,6 +255,7 @@ def _purge_documents(container: Any, planned: RetentionPlan, result: dict[str, A
                 except Exception:
                     logger.exception("Could not audit a failed retention cleanup")
                 raise
+            cleared.update(not_deleted(container))
             result.update(cleared)
             _audit_delete({"kind": "saved_answers", "documents_deleted": len(deleted), **cleared},
                           user_id, ip_address)
@@ -340,6 +342,9 @@ def purge(container: Any, now: float | None = None, *, only_if_enforced: bool = 
                 planned = plan(container, now, policy=policy)
                 _purge_documents(container, planned, result, user_id, ip_address)
             _purge_traces(container, planned, result, user_id, ip_address)
+            if left := not_deleted(container):
+                result.update(left)
+                logger.warning("Retention: %s", left["not_deleted"])
         except Exception as exc:
             _record_run(container, result, f"{type(exc).__name__}: {exc}")
             raise

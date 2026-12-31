@@ -10,7 +10,7 @@ from ..core.document_acl import get_acl_enforcer, get_acl_store, resolve_acl_def
 from ..core.documents import content_sha256
 from ..core.onboarding import create_onboarding_flow, get_example_queries, get_sample_documents
 from . import audit_trail
-from .documents import _clean_up_after_delete, _forget_derived_at_once, create_acl_for_new_document
+from .documents import _clean_up_after_delete, _forget_derived_at_once, _left_message, create_acl_for_new_document
 from ..services import ServiceContainer, get_container
 
 router = APIRouter(prefix="/onboarding", tags=["onboarding"])
@@ -199,4 +199,4 @@ def clear_demo_corpus(
         "count": deleted,
         **cleared,
     })
-    return {"deleted": deleted, "document_count": len(container.document_store.list())}
+    return {"deleted": deleted, "document_count": len(container.document_store.list()), **_left_message(cleared)}

@@ -57,7 +57,7 @@ from .documents import LEGACY_AUTHORITY_METADATA_KEYS, TrustRecord, content_sha2
 from .markdown_text import is_markdown_upload, without_markup_characters
 from .places import PAGE_LABELS_KEY, PLACES_KEY
 from .legacy_filter import LEGACY_FILTER_NAME, LEGACY_FILTER_VERSION, LegacyFilterCheck, check_legacy_document
-from .pii_detector import mask_texts
+from .pii_detector import mask_texts, masking_rules
 from .prompt_guard import INJECTION_PATTERNS, InjectionAttempt, get_prompt_guard, replace_whole_values, sanitize_at_ingest
 
 if TYPE_CHECKING:
@@ -570,6 +570,33 @@ class SourceScreener:
         self._scan_cache: OrderedDict[str, tuple[str, DirectiveScan]] = OrderedDict()
         self._legacy_cache: OrderedDict[str, tuple[str, LegacyFilterCheck]] = OrderedDict()
         self._lock = Lock()
+        self._excerpt_cache: OrderedDict[str, tuple[str, list[str]]] = OrderedDict()
+        self._as_read: Callable[[Document], Document] | None = None
+
+    def set_reading(self, as_read: Callable[[Document], Document] | None) -> None:
+        """How search and the model read a stored document. Without this they read it as it is stored."""
+        self._as_read = as_read
+
+    def as_read(self, document: Document) -> Document:
+        return document if self._as_read is None else self._as_read(document)
+
+    def _names_read(self, document: Document, digest: str, spans: list[str]) -> tuple[str, list[str]]:
+        """The title and the excerpts of a document that is named in an answer."""
+        read = self.as_read(document)
+        if read is document:
+            return document.title, spans
+        key = f"{digest} {masking_rules()} {json.dumps([document.title, spans])}"
+        masked = self._lru_get(self._excerpt_cache, document.id, key)
+        if masked is None:
+            # Together with the text: an excerpt alone may not show what a number is.
+            masked = mask_texts(document.title, document.text, *spans, stored=True)[2:]
+            self._lru_set(self._excerpt_cache, document.id, key, masked)
+        return read.title, list(masked)
+
+    def read_document(self, doc_id: str) -> Document | None:
+        """``stored_document`` as search and the model read it. The screening itself always reads the stored text."""
+        document = self.stored_document(doc_id)
+        return None if document is None else self.as_read(document)
 
     def invalidate(self, doc_id: str | None = None) -> None:
         """Evict one document or all documents from in-memory screening caches."""
@@ -577,9 +604,11 @@ class SourceScreener:
             if doc_id is None:
                 self._scan_cache.clear()
                 self._legacy_cache.clear()
+                self._excerpt_cache.clear()
             else:
                 self._scan_cache.pop(doc_id, None)
                 self._legacy_cache.pop(doc_id, None)
+                self._excerpt_cache.pop(doc_id, None)
 
     def _lru_get(self, cache: OrderedDict[str, tuple[str, Any]], doc_id: str, key: str) -> Any | None:
         with self._lock:
@@ -776,10 +805,11 @@ class SourceScreener:
             if legacy.held:
                 detectors.append(LEGACY_FILTER_NAME)
                 spans.extend(legacy.excerpts)
+            title, spans = self._names_read(document, digest, spans) if directed else (document.title, spans)
             policy = report.policy if report is not None else self.policy()
             assessment = SourceAssessment(
                 document_id=document.id,
-                title=document.title,
+                title=title,
                 trust_level=trust,
                 assistant_directed=directed,
                 withheld=directed and trust == TRUST_UNVERIFIED and policy == POLICY_WITHHOLD,

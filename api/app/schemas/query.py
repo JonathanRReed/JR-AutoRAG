@@ -166,6 +166,14 @@ class QueryResponse(BaseModel):
     steps: list[PipelineStepOut] = Field(default_factory=list)
     trace_bundle_available: bool | None = None
     needs_clarification: bool | None = None
+    not_ready: dict[str, Any] | None = Field(
+        default=None,
+        exclude_if=lambda state: state is None,
+        description=(
+            "Only there when nothing was searched because the documents are still being prepared: 'ready' is false, "
+            "and 'done' of 'total' documents can be found. Ask again later."
+        ),
+    )
     conflicts: list[ConflictOut] = Field(default_factory=list)
     claim_verifications: list[ClaimVerificationOut] = Field(default_factory=list)
     withheld_sources: list[ScreenedSourceOut] = Field(

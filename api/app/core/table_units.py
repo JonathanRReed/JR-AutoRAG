@@ -212,6 +212,7 @@ def add_table_units(
             assessment = screener.assess(chunk.doc_id)
             if not doc or assessment.withheld or assessment.content_sha256 != content_sha256(doc.text):
                 continue
+            doc = screener.as_read(doc)
             positions = str(doc.metadata.get("table_continuations", ""))
             continuations = {int(s) for s in positions.split(",") if s.isdecimal() and len(s) <= 12}
             documents[chunk.doc_id] = (doc.text, continuations)

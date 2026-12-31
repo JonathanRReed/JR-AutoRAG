@@ -13,6 +13,7 @@ from ..core.documents import content_sha256
 from ..core.onboarding import get_sample_documents
 from ..core.prompt_guard import sanitize_at_ingest
 from ..core.source_screening import text_to_store
+from ..core.hybrid_retrieval import need_whole_index
 from ..core.golden_eval import (
     EvalRunStore,
     GoldenSetEvaluator,
@@ -230,6 +231,7 @@ async def run_batch_evaluation(
     container: ServiceContainer = Depends(get_container),
 ):
     """Run batch evaluation on a golden set."""
+    need_whole_index(container.retrieval_engine)
     evaluator = get_evaluator()
 
     try:
@@ -339,6 +341,7 @@ async def run_eval_gates(
     orchestrator = container.orchestrator
     if orchestrator is None:
         raise HTTPException(status_code=503, detail="Orchestrator not initialized")
+    need_whole_index(container.retrieval_engine)
 
     thresholds = EvalThresholds.strict() if strict else EvalThresholds.lenient()
     gated = GatedEvaluator(

@@ -97,7 +97,7 @@ from .providers import LLMProvider, OllamaCloudProvider, OllamaProvider, Provide
 from .query_mode import QueryMode, build_no_evidence_answer
 from .ragas_eval import InvocationEvaluator, RAGASEvaluator
 from .reflection import SelfReflector
-from .hybrid_retrieval import MODEL_MESSAGES, EmbeddingModelPreset, QuestionSearch, question_search
+from .hybrid_retrieval import MODEL_MESSAGES, EmbeddingModelPreset, Preparing, QuestionSearch, question_search
 from .retrieval import HybridRetrievalEngine, RetrievalEngine
 
 from .retrieval_evaluator import RetrievalEvaluator, RetrievalVerdict
@@ -576,6 +576,7 @@ class Orchestrator:
             self._document_store,
             policy_getter=self._untrusted_directive_policy,
         )
+        self._source_screener.set_reading(getattr(retrieval, "as_searched", None))
         if hasattr(gatherer, "set_source_screener"):
             gatherer.set_source_screener(self._source_screener)
         if hasattr(retrieval, "set_source_screener"):
@@ -844,7 +845,7 @@ class Orchestrator:
         """Moves every time a delete forgets. Read it after the forget and pass it to the take."""
         return self._derived_generation
 
-    def forget_derived_artifacts(self) -> None:
+    def forget_derived_artifacts(self, files: bool = True) -> None:
         """Drop every graph, tree and chunk record built from documents.
 
         Every delete route calls this once the rows are gone and before the
@@ -861,7 +862,10 @@ class Orchestrator:
             self._hierarchy_ready = False
             self._chunk_records = []
             self._artifact_source_digests = {}
-            self._artifact_builder.reset()
+            if files:
+                self._artifact_builder.reset()
+            else:
+                self._artifact_builder.forget()
 
     def take_derived_artifacts_after_rebuild(self, generation: int | None = None) -> None:
         """After a delete's index rebuild succeeded, take what the retriever rebuilt.
@@ -953,6 +957,13 @@ class Orchestrator:
         """
         return self._telemetry.record(steps=steps, drop_answer=self._deleted_during_request, **fields)
 
+    def _read_documents(self) -> Any:
+        """The documents as search reads them. What goes to the model is taken from here."""
+        return self._retrieval.searched_documents if self._reads_masked() else self._document_store
+
+    def _reads_masked(self) -> bool:
+        return getattr(getattr(self, "_retrieval", None), "masks", False) is True
+
     def _artifact_is_current(self, doc_id: str) -> bool:
         """True only when a derived artifact provably came from the text now stored.
 
@@ -963,7 +974,7 @@ class Orchestrator:
         if not recorded:
             return False
         hasher = getattr(getattr(self, "_retrieval", None), "compute_content_hash", None) or content_sha256
-        document = self._source_screener.stored_document(doc_id)
+        document = self._source_screener.read_document(doc_id)
         return document is not None and hasher(document.text) == recorded
 
     def _current_chunk_records(self) -> list[tuple[str, Any]]:
@@ -1123,7 +1134,7 @@ class Orchestrator:
                     if allowed_document_ids is not None and doc_id not in allowed_document_ids:
                         continue
                     if doc_id not in title_cache:
-                        stored_doc = self._source_screener.stored_document(doc_id)
+                        stored_doc = self._source_screener.read_document(doc_id)
                         title_cache[doc_id] = (
                             stored_doc.title if stored_doc is not None else f"Document {doc_id}"
                         )
@@ -1677,6 +1688,7 @@ class Orchestrator:
             # states never share an entry.
             "pii_redaction_active": self.pii_redaction_state().active,
             "masking_rules": masking_rules(),
+            **({"masked_passages": True} if self._reads_masked() else {}),
             "provider": {
                 "name": provider.name if provider else "",
                 "base_url": str(provider.base_url) if provider else "",
@@ -1788,6 +1800,7 @@ class Orchestrator:
         # The question and history are registered in full, before anything
         # trims or splits them.
         redactor.register(query, *[turn.get("content") for turn in history or [] if isinstance(turn, dict)])
+        read_masked, began = self._reads_masked(), datetime.now(UTC)
         # Read once, together: the revision this request runs under and the key
         # that proves which earlier answers were written under it. Only the
         # exchanges whose answer verifies go any further.
@@ -1810,7 +1823,7 @@ class Orchestrator:
         search_token = question_search.set(search)
         active_questions.add(id(search))
         try:
-            result = await self._answer_screened(
+            result = self._not_searched(query, on_token, began, [], conversation_id, redactor) if self._no_words_yet() else await self._answer_screened(
                 query,
                 document_ids=document_ids,
                 on_step=on_step,
@@ -1839,6 +1852,8 @@ class Orchestrator:
             question_search.reset(search_token)
             _REQUEST_DELETE_GENERATION.reset(delete_generation)
         redactor.end_token_stream()
+        if self._reads_masked() and not read_masked:  # Masking was turned on meanwhile, and this comes from the stored texts.
+            result = self._not_searched(query, None, began, [], conversation_id, redactor)
         result = redactor.result(result)
         if on_token and semantic_evidence.model_path():
             on_token(result["answer"])
@@ -1998,7 +2013,7 @@ class Orchestrator:
         if not redactor.active or report is None:
             return
         for assessment in [*report.withheld, *report.flagged]:
-            document = self._source_screener.stored_document(assessment.document_id)
+            document = self._source_screener.read_document(assessment.document_id)
             redactor.register(
                 getattr(document, "text", None),
                 getattr(document, "title", None),
@@ -2055,6 +2070,24 @@ class Orchestrator:
             recorded_query, answer, "sources_withheld", pipeline_start, pipeline_steps, conversation_id, redactor,
         )
         return self._attach_screening(result, report)
+
+    def _no_words_yet(self) -> Preparing | None:
+        preparing = getattr(self._retrieval, "preparing", None)
+        state = preparing() if callable(preparing) else None
+        return state if isinstance(state, Preparing) and state.step == "words" else None
+
+    def _not_searched(
+        self, query: str, on_token: Callable[[str], None] | None, began: datetime, steps: list[PipelineStep],
+        conversation_id: str | None, redactor: _RequestRedactor,
+    ) -> dict:
+        """The reply while the index is made: that nothing was searched, and how far it is."""
+        preparing = self._no_words_yet()
+        notice = f"{preparing.notice} Ask again in a moment." if preparing else INDEX_REBUILDING
+        if on_token is not None:
+            on_token(notice)
+        result = self._result_without_model(
+            redactor.text(query), notice, "index_rebuilding", began, steps, conversation_id, redactor)
+        return {**result, "answered": False, **({"not_ready": preparing.as_field()} if preparing else {})}
 
     def _result_without_model(
         self,
@@ -3228,13 +3261,7 @@ class Orchestrator:
             remember_candidates(evidence)
 
         def index_rebuilding() -> dict:
-            if on_token is not None:
-                on_token(INDEX_REBUILDING)
-            result = self._result_without_model(
-                redactor.text(query), INDEX_REBUILDING, "index_rebuilding", pipeline_start, pipeline_steps,
-                conversation_id, redactor,
-            )
-            return {**result, "answered": False}
+            return self._not_searched(query, on_token, pipeline_start, pipeline_steps, conversation_id, redactor)
 
         search = question_search.get()
         if search is not None and search.interrupted and not search.found and not total_graph_chunks:
@@ -3263,7 +3290,7 @@ class Orchestrator:
         if contextual_query != query and self._screening_changed_during_request():
             contextual_query = query
         references = await asyncio.to_thread(
-            follow_references, contextual_query, chunks, self._document_store, document_ids,
+            follow_references, contextual_query, chunks, self._read_documents(), document_ids,
             self._source_screener, lambda: trace_id in self._cancelled_traces,
         )
         retrieval_details["references_opened"] = len(references)
@@ -3313,7 +3340,7 @@ class Orchestrator:
                 if _accepts_kwarg(bridge_fn, "missing_aspects"):
                     bridge_kwargs["missing_aspects"] = last_missing_aspects
                 try:
-                    raw_bridge = bridge_fn(query, chunks, self._document_store, **bridge_kwargs)
+                    raw_bridge = bridge_fn(query, chunks, self._read_documents(), **bridge_kwargs)
                 except Exception as exc:
                     logger.warning("Local span bridge failed (non-blocking): %s", redactor.error(exc))
                     raw_bridge = []
@@ -3335,7 +3362,7 @@ class Orchestrator:
                 # Aggregation sorts by retrieval rank; put verified sources first again.
                 chunks = order_by_trust(aggregate_evidence(chunks + extra_context))
 
-        rows = table_evidence(contextual_query, chunks, self._document_store, self._source_screener, document_ids)
+        rows = table_evidence(contextual_query, chunks, self._read_documents(), self._source_screener, document_ids)
         retrieval_details["table_spans"] = len(rows)
         if rows:
             redactor.register_chunks(rows)
@@ -3365,7 +3392,7 @@ class Orchestrator:
                 elif _accepts_kwarg(merge_fn, "max_merge_gap_chars"):
                     merge_kwargs["max_merge_gap_chars"] = max_merge_gap_chars
                 try:
-                    merge_result = merge_fn(chunks, self._document_store, **merge_kwargs)
+                    merge_result = merge_fn(chunks, self._read_documents(), **merge_kwargs)
                 except Exception as exc:
                     logger.warning("Adjacent chunk merge failed (non-blocking): %s", redactor.error(exc))
                     merge_result = None

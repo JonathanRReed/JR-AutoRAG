@@ -7,6 +7,7 @@ import logging
 import os
 import tempfile
 import threading
+from dataclasses import replace
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -33,8 +34,11 @@ from .core import (
     TelemetryStore,
 )
 from .core.autotune.exam import Exam
-from .core.document_view import DocumentView, is_masked
+from .core.cache import get_cache_manager
+from .core.document_view import DocumentView, is_masked, search_masking
+from .core.leftovers import Leftovers
 from .core.orchestrator import planner_config_state, restore_planner_config_state
+from .core.own_files import finish_deletions
 from .core.paths import configured_data_dir, keep_private, migrate_legacy_files, release_active_data_dir, set_active_data_dir
 from .core.secrets_vault import restore_key_changes
 from .schemas.config import AppConfig, ProviderConfig
@@ -70,6 +74,7 @@ def _build_retrieval_config(cfg: AppConfig) -> HybridConfig:
         deployment_profile=cfg.deployment_profile.value,
         backend_map={key: backend.backend_id for key, backend in cfg.backends.items()},
         fallback_map={key: fallback.order for key, fallback in cfg.fallbacks.items()},
+        masking=search_masking(cfg),
     )
 
 
@@ -124,6 +129,7 @@ class ServiceContainer:
         # the container is alive.
         set_active_data_dir(data_dir, owner=self)
         migrate_legacy_files()
+        finish_deletions(data_dir)
         self.config_store = ConfigStore(data_dir / "config.json")
         self.document_store = DocumentStore(
             data_dir / "documents.db",
@@ -156,6 +162,7 @@ class ServiceContainer:
                     "(document_acls.json) was lost, put it back and restart.", open_to_all,
                 )
 
+        self.document_view = DocumentView(data_dir / "document_view.json", self.document_store.index_secret)
         retrieval_config = _build_retrieval_config(cfg)
 
         bq_config, bq_enabled = self._build_bq_config(cfg)
@@ -166,10 +173,12 @@ class ServiceContainer:
             bq_enabled=bq_enabled,
             persist_path=data_dir / "indexes",
             load_models=False,
+            document_view=self.document_view,
         )
         # Reading a saved index is quick. Everything slow (models, and a new index if
         # there is none) runs in the background, started below.
-        index_loaded = self.retrieval_engine.load_index()
+        if not self.retrieval_engine.load_index():
+            self.retrieval_engine.expect_build()
 
         self.provider_factory = ProviderFactory()
         self.ingest = IngestPipeline(
@@ -194,17 +203,28 @@ class ServiceContainer:
             document_store=self.document_store,
         )
         self.orchestrator.rebuild(cfg)
+        for files in (self.orchestrator._artifact_builder, self.ingest._langextract):
+            files.take_over(lambda: {doc.id for doc in self.document_store.list()})
         self.exam = Exam(self)
         self.ingest.set_on_index_updated(self.orchestrator.sync_derived_from_retriever)
-        self.retrieval_engine.start_loading(
-            build=not index_loaded, on_index_changed=self.orchestrator.sync_derived_from_retriever)
+        self._leftovers = Leftovers(data_dir)
+        self.retrieval_engine.tidy = self._leftovers.tidy
+        if not self.retrieval_engine.masks:
+            self._expect_leftovers()
+        self.retrieval_engine.on_built = self.ingest.name_unsplit
+        self.retrieval_engine.start_loading(on_index_changed=self.orchestrator.sync_derived_from_retriever)
         self.ingest.resume()
-        self.document_view = DocumentView(data_dir / "document_view.json", self.document_store.index_secret)
         self._prepare_document_view()
 
         # Register orchestrator in global state for traces.py access
         from .state import set_orchestrator
         set_orchestrator(self.orchestrator)
+
+    def _expect_leftovers(self) -> None:
+        try:
+            self._leftovers.expect()
+        except OSError as error:  # Tried again after the index is made, and at the next change of masking.
+            logger.warning("The note about deleted search files could not be taken away: %s", type(error).__name__)
 
     def _prepare_document_view(self) -> None:
         if is_masked(self):
@@ -475,9 +495,15 @@ class ServiceContainer:
         ``persist`` stores the config. It runs as the last step that can be
         undone, so a failed write puts the running config back too. Returns
         what it returns.
+
+        Where search reads other texts from now on, masked or not, the old
+        index is emptied right after that, and a new one is made in the
+        background.
         """
         self._enforce_runtime_policy(cfg)
         retrieval_config = _build_retrieval_config(cfg)
+        masking = getattr(getattr(self.retrieval_engine, "_config", None), "masking", retrieval_config.masking)
+        other_texts = masking != retrieval_config.masking
         bq_settings = (
             self._build_bq_config(cfg) if hasattr(self.retrieval_engine, "set_bq_config") else None
         )
@@ -490,7 +516,10 @@ class ServiceContainer:
             self.smart_planner.rebuild(cfg)
             self.planner = self.smart_planner if cfg.retrieval.planner_mode != "simple" else self.simple_planner
             self.orchestrator.set_planner(self.planner)
-            self.retrieval_engine.reconfigure(retrieval_config)
+            if other_texts:
+                self.retrieval_engine.reconfigure(replace(retrieval_config, masking=masking), later=True)
+            else:
+                self.retrieval_engine.reconfigure(retrieval_config)
             self.orchestrator.rebuild(
                 cfg,
                 policy_registry=LocalFirstRegistry(cfg),
@@ -499,7 +528,9 @@ class ServiceContainer:
             )
             if bq_settings is not None:
                 bq_config, bq_enabled = bq_settings
-                self.retrieval_engine.set_bq_config(bq_config, enabled=bq_enabled, rebuild=True)
+                self.retrieval_engine.set_bq_config(bq_config, enabled=bq_enabled, rebuild=not other_texts)
+            if other_texts and not retrieval_config.masking:
+                self._leftovers.expect()  # Masking is only turned off once it is noted that files made from now on have to go again.
             stored = persist() if persist is not None else None
         except BaseException as exc:
             # Restore keys before rebuilding search so the restored embedder reads the old key.
@@ -509,10 +540,15 @@ class ServiceContainer:
             except Exception as key_exc:
                 key_restore_failed = True
                 logger.error("Could not restore the saved provider keys: %s", type(key_exc).__name__)
-            self._restore_config_snapshot(snapshot, rebuild_provider=key_restore_failed)
+            self._restore_config_snapshot(snapshot, rebuild_provider=key_restore_failed, same_index=other_texts)
             if key_restore_failed and isinstance(exc, Exception):
                 raise RuntimeError(f"{exc}. The saved provider keys could not be restored.") from exc
             raise
+        if other_texts:
+            self._expect_leftovers()
+            self.retrieval_engine.start_over(retrieval_config)
+            self.orchestrator.forget_derived_artifacts(files=False)  # With masking on, ``Leftovers`` deletes them.
+            get_cache_manager().queries.invalidate_all()
         # Clearing conversation memory and advancing the screening revision
         # cannot be undone, so they wait until every step has succeeded.
         self.orchestrator.apply_screening_inputs(previous_screening_policy)
@@ -538,7 +574,7 @@ class ServiceContainer:
             ),
         }
 
-    def _restore_config_snapshot(self, snapshot: dict, *, rebuild_provider: bool = False) -> None:
+    def _restore_config_snapshot(self, snapshot: dict, *, rebuild_provider: bool = False, same_index: bool = False) -> None:
         """Put back what apply_config changed. Each step is tried on its own."""
         self.planner = snapshot["planner"]
         for planner, state in snapshot["planners"]:
@@ -560,7 +596,7 @@ class ServiceContainer:
         previous = snapshot["retrieval"]
         if previous is not None and (rebuild_provider or getattr(engine, "_config", None) is not previous):
             try:
-                engine.reconfigure(previous)
+                engine.reconfigure(previous, **({"later": True} if same_index else {}))
             except Exception as exc:  # pragma: no cover - best effort
                 logger.error("Could not restore the retrieval config: %s", type(exc).__name__)
         bq = snapshot["bq"]

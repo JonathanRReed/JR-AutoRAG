@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -24,7 +25,9 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .own_files import OwnFiles
 from .paths import bind_to_data_dir, data_path, is_stale
+from .persistence_validation import validate_graph
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -34,16 +37,43 @@ if TYPE_CHECKING:
     from .source_screening import SourceScreener
 
 
+# Every form that ``get_corpus_version`` has had, and the word for a build without one.
+_NAMES = re.compile(
+    r"(?:graph|hierarchy)_(?:\d+|updating:\d+|manual_trigger"
+    r"|(?:\d+\.\d+|\d(?:\.\d+)?e[+-]\d+):\d+(?::no-vectors)?(?::no-reranker)?)\.json")
+
+
+def _documents(name: str, data: Any) -> set[str] | None:
+    """The documents that a graph or tree file was made from. None if it hasn't exactly what the builder writes, in this version and the ones before."""
+    if not _NAMES.fullmatch(name) or not isinstance(data, dict):
+        return None
+    if name.startswith("graph_"):
+        if data.keys() != {"entities", "relationships", "chunk_documents", "communities"}:
+            return None
+        validate_graph(data)
+        return set(data["chunk_documents"].values())
+    ours = all(isinstance(tree, dict) and tree.keys() == {"doc_id", "node_count"} and tree["doc_id"] == doc_id
+               and type(tree["node_count"]) is int for doc_id, tree in data.items())
+    return set(data) if ours else None
+
+
+def saved_artifacts(folder: Path) -> OwnFiles:
+    """The graph and tree files in this folder that the builder wrote, and its half-written ones."""
+    return OwnFiles(folder, _NAMES, _documents, atomic=True)
+
+
 class _Superseded(Exception):
     """A reset happened after this build took its input; its result is discarded."""
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    """Atomically write UTF-8 text via a temp file in the same directory."""
+def _atomic_write_text(path: Path, text: str, begin: Callable[[str], None] | None = None) -> None:
+    """Atomically write UTF-8 text via a temp file in the same directory. ``begin`` gets its name while it's empty."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            if begin is not None:
+                begin(os.path.basename(tmp_path))
             handle.write(text)
         os.replace(tmp_path, path)
     except BaseException:
@@ -144,6 +174,7 @@ class ArtifactBuilder:
         """
         self._persist_path = Path(persist_path) if persist_path is not None else data_path("artifacts")
         self._persist_path.mkdir(parents=True, exist_ok=True)
+        self._own = saved_artifacts(self._persist_path)
         self._progress = BuildProgress()
         self._on_progress = on_progress
         self._build_task: asyncio.Task | None = None
@@ -377,7 +408,8 @@ class ArtifactBuilder:
             with self._lock:
                 if not should_continue():
                     raise _Superseded
-                _atomic_write_text(graph_path, graph_data)
+                with self._own.saving(graph_path.name, graph_data) as begin:
+                    _atomic_write_text(graph_path, graph_data, begin)
                 self._graph = graph
                 self._progress.graph_rag.status = ArtifactStatus.READY
                 self._progress.graph_rag.completed_at = time.time()
@@ -467,7 +499,9 @@ class ArtifactBuilder:
             with self._lock:
                 if not self._is_current(generation):
                     raise _Superseded
-                _atomic_write_text(hierarchy_path, json.dumps(tree_data, indent=2))
+                tree_text = json.dumps(tree_data, indent=2)
+                with self._own.saving(hierarchy_path.name, tree_text) as begin:
+                    _atomic_write_text(hierarchy_path, tree_text, begin)
                 self._trees = trees
                 self._progress.raptor.status = ArtifactStatus.READY
                 self._progress.raptor.completed_at = time.time()
@@ -524,6 +558,22 @@ class ArtifactBuilder:
         # actually reconstructed.
         return loaded_any
 
+    def forget(self) -> None:
+        """Forget every built artifact in memory. The files stay."""
+        with self._lock:
+            self._forget()
+        self._notify_progress()
+
+    def _forget(self) -> None:
+        self._generation += 1
+        self._progress = BuildProgress()
+        self._graph = None
+        self._trees = {}
+
+    def take_over(self, stored: Callable[[], set[str]]) -> None:
+        """Files of an earlier version that were made from these documents belong to this installation."""
+        self._own.take_over(stored)
+
     def reset(self) -> None:
         """Forget every built artifact, in memory and on disk.
 
@@ -534,18 +584,13 @@ class ArtifactBuilder:
         """
         failed: OSError | None = None
         with self._lock:
-            self._generation += 1
-            self._progress = BuildProgress()
-            self._graph = None
-            self._trees = {}
+            self._forget()
             # Files from every corpus version: each was written from text that
             # may since have been deleted.
-            for pattern in ("graph_*.json", "hierarchy_*.json"):
-                for path in self._persist_path.glob(pattern):
-                    try:
-                        path.unlink(missing_ok=True)
-                    except OSError as exc:
-                        failed = failed or exc
+            try:
+                self._own.delete(similar="*.json")
+            except OSError as exc:
+                failed = exc
         self._notify_progress()
         if failed is not None:
             raise failed

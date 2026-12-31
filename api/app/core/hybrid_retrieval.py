@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 import numpy as np
@@ -54,6 +54,7 @@ from ..model_store import (
 from .cache import get_cache_manager
 from .added_lines import added_lines
 from .chunking import Chunk, ChunkingStrategy, get_chunker
+from .document_view import DocumentView, MaskedStore
 from .documents import Document, DocumentStore
 from .markdown_text import uses_hash_headings
 from .hierarchy import DocumentTree
@@ -251,6 +252,41 @@ class QuestionSearch:
 question_search: ContextVar[QuestionSearch | None] = ContextVar("question_search", default=None)
 
 
+@dataclass(frozen=True)
+class Preparing:
+    """How far a new index is: the documents that can be found by their words, and after that those the search model has read."""
+
+    step: Literal["words", "meaning"]
+    done: int
+    total: int
+
+    @property
+    def notice(self) -> str:
+        what = "Search by meaning is" if self.step == "meaning" else "Your documents are"
+        return f"{what} being prepared: {self.done:,} of {self.total:,}."
+
+    def as_field(self) -> dict[str, Any]:
+        return {"ready": False, "step": self.step, "done": self.done, "total": self.total}
+
+
+class IndexNotReady(RuntimeError):
+    """Something that needs the whole index was asked for before it stands."""
+
+    def __init__(self, preparing: Preparing | None = None) -> None:
+        self.preparing = preparing
+        super().__init__(f"Not ready yet. {preparing.notice if preparing else 'The search index is being updated.'} "
+                         "Nothing was measured. Try again when that is done.")
+
+
+def need_whole_index(engine: Any) -> None:
+    """Refuse to measure on an index that is still being made."""
+    preparing = getattr(engine, "preparing", None)
+    if callable(preparing) and isinstance(state := preparing(), Preparing):
+        raise IndexNotReady(state)
+    if getattr(engine, "_index_building", False) is True and not engine._chunks:
+        raise IndexNotReady
+
+
 # What a person reads in /readyz, by model state. No names or paths: that endpoint is public.
 MODEL_MESSAGES = {
     "embedding_model": {
@@ -287,19 +323,15 @@ def _take_load_lock(engine_ref: weakref.ref) -> bool:
     return True
 
 
-def _load_in_background(engine_ref: weakref.ref, build: bool) -> None:
+def _load_in_background(engine_ref: weakref.ref) -> None:
     """Thread body of ``start_loading``."""
     while True:
         try:
             engine = engine_ref()
-            if engine is not None and build:
-                build = False
-                try:
-                    if not engine._closed.is_set():
-                        engine.build()
-                        engine._index_changed()
-                finally:
-                    engine._loader_building = False
+            built = engine is not None and engine._loader_building
+            if built:
+                engine._prepare_words()
+                engine._index_changed()
             del engine
             if not _take_load_lock(engine_ref):
                 return
@@ -310,6 +342,9 @@ def _load_in_background(engine_ref: weakref.ref, build: bool) -> None:
                 engine._init_models()
             finally:
                 LOAD_LOCK.release()
+            if not built and engine._split_after_load():
+                engine._index_changed()
+            engine._tidy_up()  # Needs the passages, not their vectors.
             if engine._complete_vectors():
                 engine._index_changed()
         except Exception as error:
@@ -318,6 +353,22 @@ def _load_in_background(engine_ref: weakref.ref, build: bool) -> None:
         if engine is None or not engine._loads_again():
             return
         del engine
+
+
+def _tidy_again(engine_ref: weakref.ref, closed: threading.Event) -> None:
+    """Thread body: until the old search files are gone. With a full disk that can take until someone makes room."""
+    wait = 0.5
+    while not closed.wait(wait):
+        engine = engine_ref()
+        if engine is None:
+            return
+        engine._tidied()
+        with engine._tidy_turn:
+            if not engine._files_left:
+                engine._tidier = None
+                return
+        del engine
+        wait = min(wait * 2, 60.0)
 
 
 # Added files are saved together: this many seconds after the last one, and at the latest this many after the first.
@@ -329,6 +380,8 @@ FEWEST_PASSAGES, MOST_PASSAGES, QUICK, SLOW = 16, 2048, 2.0, 8.0
 # A file waits this long for running questions before it goes into the index, and a question this long for a file.
 # A question that a file has cut off once gets more time for its second try.
 WAIT_FOR_QUESTIONS, WAIT_FOR_SECOND_TRY, WAIT_FOR_FILE = 2.0, 30.0, 10.0
+# A change of what search reads waits this long until the work on the old index has stopped.
+WAIT_FOR_STOP = 30.0
 
 
 def _save_in_background(engine_ref: weakref.ref) -> None:
@@ -525,6 +578,7 @@ class HybridConfig:
     deployment_profile: str = "local_only"
     backend_map: dict[str, str] = field(default_factory=dict)
     fallback_map: dict[str, list[str]] = field(default_factory=dict)
+    masking: str = ""  # The rules of the masks when search works on the masked texts, see ``search_masking``.
 
     def __post_init__(self):
         """Apply model preset if specified."""
@@ -551,13 +605,15 @@ class HybridRetrievalEngine:
         config: HybridConfig | None = None,
         persist_path: str | Path | None = DEFAULT_INDEX_DIR,
         load_models: bool = True,
+        document_view: DocumentView | None = None,
     ) -> None:
         """``persist_path`` defaults to ``<data dir>/indexes``; ``None`` disables persistence.
 
         With ``load_models=False`` nothing is loaded here. Call ``start_loading`` to load
         in the background; until it is done, search uses keywords.
         """
-        self._docs = documents
+        self._stored = documents
+        self._masked = MaskedStore(documents, document_view or DocumentView())
         self._config = config or HybridConfig()
         if persist_path is DEFAULT_INDEX_DIR:
             persist_path = data_path("indexes")
@@ -572,7 +628,21 @@ class HybridRetrievalEngine:
         self._loader_lock = threading.Lock()  # Guards the next three. Never held during a load.
         self._loader: threading.Thread | None = None
         self._loader_ending = False
-        self._loader_building = False
+        self._loader_building = False  # A new index is wanted, and its words are not in yet.
+        self._words_done = (0, 0)  # Of so many documents in all.
+        self._meaning_due = False  # The search model still has to read the new index.
+        self._settings_turn = threading.Lock()
+        self._halted = False  # The settings are about to change what the index is made from.
+        self.tidy: Callable[[HybridRetrievalEngine, float | None], None] | None = None
+        self._tidy_turn = threading.Lock()
+        self.saved_index_stays = False  # The loader could not delete the index that it replaced.
+        self._files_left = False  # The last try to tidy up failed.
+        self._tidier: threading.Thread | None = None  # Tries again until then. One at most.
+        self.made_at = time.monotonic()
+        self._masking_changed_at: float | None = None
+        # The documents without passages because they could not be cut, and why. Not known why ("") right after an index was loaded.
+        self.unsplit: dict[str, str] = {}
+        self.on_built: Callable[[], None] | None = None
         self._retry_wanted = False
         self._on_index_changed: Callable[[], None] | None = None
         self._closed = threading.Event()
@@ -732,7 +802,8 @@ class HybridRetrievalEngine:
         embedder = self._embedder if embedder is None else embedder
         model_id = self._embedder_model_id(embedder) or self._config.embedding_model
         expected_dim = self._expected_embedding_dim(embedder)
-        normalization = "l2" if isinstance(embedder, ProfiledEmbedder) else "model_default"
+        profiled = isinstance(embedder, ProfiledEmbedder) or embedder is None and model_id in EMBEDDING_PROFILES
+        normalization = "l2" if profiled else "model_default"
         payload = {
             "embedding_fingerprint": embedding_fingerprint(model_id),
             "prompt_mode": prompt_mode,
@@ -935,6 +1006,8 @@ class HybridRetrievalEngine:
         with self._loader_lock:
             if self._closed.is_set():
                 return
+            if build:
+                self.expect_build()
             if self.loading() and not self._loader_ending:
                 self._retry_wanted |= retry  # The running loader takes it when it is done.
                 return
@@ -942,11 +1015,146 @@ class HybridRetrievalEngine:
                 self._forget_failures()
             self._on_index_changed = on_index_changed
             self._loader_ending = False
-            self._loader_building = build
             # A weak reference: a waiting loader must not keep a discarded engine alive.
             self._loader = threading.Thread(
-                target=_load_in_background, args=(weakref.ref(self), build), name="autorag-model-loader", daemon=True)
+                target=_load_in_background, args=(weakref.ref(self),), name="autorag-model-loader", daemon=True)
             self._loader.start()
+
+    def expect_build(self) -> None:
+        """If there are documents, the loader makes the index from now on, and nobody else does. Questions are told how far it is."""
+        with self._index_lock:
+            self._words_done = (0, len(self._stored.list()))
+            self._loader_building = self._words_done[1] > 0
+
+    def preparing(self) -> Preparing | None:
+        """How far the new index is, or None when it stands."""
+        with self._index_lock:
+            if self._loader_building:
+                return Preparing("words", *self._words_done)
+            if self._meaning_due and self._embedder is not None and (missing := self._missing()):
+                total = len(self._indexed_source_hashes)
+                return Preparing("meaning", total - len({self._chunks[row][0] for row in missing}), total)
+            return None
+
+    def _prepare_words(self) -> None:
+        """Put the words of all documents into a new index. Once, or again when one was deleted or replaced meanwhile."""
+        try:
+            if _take_load_lock(weakref.ref(self)):
+                try:  # First, because it says how long a passage can be.
+                    with self._model_lock:
+                        self._load_embedder()
+                finally:
+                    LOAD_LOCK.release()
+            while self._loader_building and not self._closed.is_set():
+                if self._halted:
+                    time.sleep(0.01)
+                    continue
+                with self._index_write_lock:
+                    with self._mutating_index():
+                        self._build_index(vectors=False)
+                        self._vectors_added()
+                    while self._indexed_source_hashes and (added := self._waiting()):
+                        self._take_in(added, False, name_failures=True)
+                self._built()
+                with self._index_lock:
+                    if not self._stored.list():
+                        self._loader_building = False
+        except BaseException:
+            self._loader_building = False  # The next question tries again.
+            raise
+
+    def _words_are_in(self) -> None:
+        """The end of ``_prepare_words``, under the lock. Whoever deletes a document leaves the index to the loader until then."""
+        if (self._loader_building and threading.current_thread() is self._loader and self._indexed_source_hashes
+                and not self._indexed_sources_changed(self._indexed_source_hashes)):
+            self._loader_building, self._meaning_due = False, True
+
+    @property
+    def old_files_left(self) -> bool:
+        """With masking on: something made from the stored texts could not be deleted yet."""
+        return self.masks and self._files_left
+
+    @property
+    def masking_changed(self) -> bool:
+        """Whether masking was turned on or off since the start."""
+        return self._masking_changed_at is not None
+
+    def _tidy_up(self) -> None:
+        self._tidied()
+        with self._tidy_turn:
+            if self._files_left and self._tidier is None:
+                self._tidier = threading.Thread(target=_tidy_again, args=(weakref.ref(self), self._closed), name="autorag-tidy", daemon=True)
+                self._tidier.start()
+
+    def _tidied(self) -> None:
+        with self._tidy_turn:
+            if self.tidy is None or self._closed.is_set() or self._loader_building:
+                return
+            try:
+                self.tidy(self, self._masking_changed_at)
+                self._files_left = False
+            except Exception as error:
+                print(f"Warning: old search files could not be deleted yet: {type(error).__name__}")
+                self._files_left = True
+
+    def _built(self) -> None:
+        if self.on_built is not None:
+            try:
+                self.on_built()
+            except Exception as error:
+                print(f"Warning: the documents that could not be split were not marked: {type(error).__name__}")
+
+    def _cut(self, doc: Document, chunker: Any, name_failures: bool) -> list[Chunk]:
+        """The passages of a document. If ``on_built`` names one that can't be cut, it has none, and the others stay searchable."""
+        try:
+            chunks = cut_passages(doc, chunker, self._config.chunk_size, self._fits) if doc.text.strip() else []
+        except Exception as error:
+            if not name_failures or self.on_built is None:
+                raise
+            self.unsplit[doc.id] = str(error) or type(error).__name__
+            return []
+        self.unsplit.pop(doc.id, None)
+        return chunks
+
+    def _split_again(self, doc_ids: Iterable[str], vectors: bool) -> bool:
+        """Under the write lock: another try for documents that could not be cut before. True if the index has one more now."""
+        stored = {doc_id: self._docs.get(doc_id) for doc_id in doc_ids if doc_id in self.unsplit}
+        for doc_id in [doc_id for doc_id, doc in stored.items() if doc is None]:
+            del self.unsplit[doc_id], stored[doc_id]
+        if not stored or not self._indexed_source_hashes:
+            return False
+        try:
+            self._take_in([Document(doc.id, doc.title, doc.text, dict(doc.metadata)) for doc in stored.values()], vectors, name_failures=True)
+        except Exception as error:  # They stay marked, and the next change tries again.
+            print(f"Warning: documents without passages could not be indexed: {type(error).__name__}")
+        self._built()
+        return any(self.has_passages(doc_id) for doc_id in stored)
+
+    def _split_after_load(self) -> bool:
+        if not self.unsplit or self._closed.is_set():
+            return False
+        with self._index_write_lock:
+            return not self._loader_building and self._split_again(list(self.unsplit), False)
+
+    def has_passages(self, doc_id: str) -> bool:
+        with self._index_lock:
+            return not self._index_building and bool(self._doc_rows(doc_id))
+
+    def start_over(self, config: HybridConfig) -> None:
+        """Take settings under which search reads other texts. Nothing of the old index is used after this, and the loader makes a new one."""
+        with self._index_write_lock:
+            with self._mutating_index(), self._index_lock:
+                self._config = config
+                self._masking_changed_at = time.time()
+                self._reset_index_data()
+                self._meaning_due = False
+                self.expect_build()
+            try:
+                if persistence := self._get_persistence():
+                    persistence.delete_index("default")
+            except OSError as error:  # It was made with other settings, so no start loads it. The loader tries again.
+                print(f"Warning: the old index was not deleted: {type(error).__name__}")
+        self.start_loading(build=True, on_index_changed=self._on_index_changed)
 
     def _forget_failures(self) -> None:
         self._retry_wanted = False
@@ -956,10 +1164,18 @@ class HybridRetrievalEngine:
     def _loads_again(self) -> bool:
         """Called by the loader as it ends: is there a retry that came in meanwhile?"""
         with self._loader_lock:
-            if self._retry_wanted and not self._closed.is_set():
+            if self._closed.is_set():
+                self._loader_ending = True
+                return False
+            if self._retry_wanted:
                 self._forget_failures()
                 return True
+            if self._halted:
+                time.sleep(0.01)
+            if self._loader_building or self._halted:
+                return True
             self._loader_ending = True
+            self._meaning_due = False
             return False
 
     def _index_changed(self) -> None:
@@ -976,6 +1192,8 @@ class HybridRetrievalEngine:
         with self._index_lock:
             self._replacement_ids.clear()
         self.wait_for_models(seconds)
+        if (tidier := self._tidier) is not None:
+            tidier.join(seconds)
         if self._save_timer is not None:
             self._save_timer.cancel()
         if self._unsaved_since is not None and self._index_write_lock.acquire(timeout=seconds):
@@ -985,7 +1203,7 @@ class HybridRetrievalEngine:
                 print(f"Warning: the index was not saved: {type(error).__name__}")
             finally:
                 self._index_write_lock.release()
-        self._on_index_changed = None
+        self._on_index_changed = self.tidy = self.on_built = None
         self._release_models()
 
     def _release_models(self) -> None:
@@ -1126,7 +1344,7 @@ class HybridRetrievalEngine:
 
     def _read_missing(self, on_read: Callable[[], None] | None) -> bool:
         changed, size = False, 64
-        while not self._closed.is_set():
+        while not (self._closed.is_set() or self._halted or self._loader_building):
             with self._index_write_lock, self._index_lock:
                 embedder, missing = self._embedder, self._missing()
                 if embedder is None or not missing:
@@ -1146,7 +1364,7 @@ class HybridRetrievalEngine:
             began = time.monotonic()
             made = self._encode_documents_cached(
                 [searched_text(chunk) for _, chunk in passages],
-                should_stop=lambda sources=sources: self._closed.is_set() or self._indexed_sources_changed(sources),
+                should_stop=lambda sources=sources: self._closed.is_set() or self._halted or self._indexed_sources_changed(sources),
                 embedder=embedder,
             )
             took = time.monotonic() - began
@@ -1189,7 +1407,7 @@ class HybridRetrievalEngine:
         return self._drop_index_if_stale(self._indexed_source_hashes)
 
     def _last_text_change(self) -> tuple[int, str | None]:
-        return self._docs.last_text_change() if isinstance(self._docs, DocumentStore) else (-1, None)
+        return self._docs.last_text_change() if isinstance(self._docs, (DocumentStore, MaskedStore)) else (-1, None)
 
     def _put_vectors(self, rows: list[int], passages: list[tuple[str, Chunk]], made: np.ndarray, moved: bool) -> None:
         """Write the vectors of ``passages`` where these stand now: other documents may have come in between."""
@@ -1366,30 +1584,99 @@ class HybridRetrievalEngine:
 
         return shared_model((kind, model_id, factory, "cpu"), load)
 
+    @property
+    def _docs(self) -> DocumentStore | MaskedStore:
+        """What search reads. With masking on that is the masked documents, also for the vectors, the trees and the graph."""
+        return self._masked if self._config.masking else self._stored
+
+    @property
+    def searched_documents(self) -> DocumentStore | MaskedStore:
+        return self._docs
+
+    @property
+    def masks(self) -> bool:
+        return bool(self._config.masking)
+
+    @property
+    def searched_as(self) -> str:
+        """The rules that search masks by, or nothing."""
+        return self._config.masking
+
+    @property
+    def vector_name(self) -> str:
+        """What kept vectors of passages are filed under, also while the search model is missing."""
+        return self._embedding_namespace(prompt_mode="document")
+
+    def as_searched(self, document: Document) -> Document:
+        """This stored document as search and the model read it."""
+        return self._masked.view.masked(document) if self.masks else document
+
+    def stored_hashes(self, documents: list[Document]) -> dict[str, str]:
+        """The hash of the text of each stored document."""
+        if not self.masks:
+            return self._source_hashes(documents)
+        return {document.id: self._masked.view.digest(document) for document in documents}
+
+    def _indexed_versions(self) -> dict[str, str]:
+        """The hash of the stored text that each document has in the index. One that has changed since may be missing."""
+        if not self.masks:
+            return self._indexed_source_hashes
+        stored = self._stored.list()
+        searched = self._source_hashes(self._masked.view.all_masked(stored))
+        return {doc_id: digest for doc_id, digest in self.stored_hashes(stored).items()
+                if searched[doc_id] == self._indexed_source_hashes.get(doc_id)}
+
+    def _stored_digest(self, doc_id: str, digest: str) -> str:
+        """The hash of the stored text of a document in the index, where ``digest`` is that of the text search reads."""
+        if not self.masks:
+            return digest
+        stored = self._stored.get(doc_id)
+        return "" if stored is None else self._masked.view.digest(stored)
+
     def _requires_rebuild(self, config: HybridConfig) -> bool:
         """Check if config changes require index rebuild."""
-        fields = ("embedding_model", "chunking_strategy", "chunk_size", "chunk_overlap")
+        fields = ("embedding_model", "chunking_strategy", "chunk_size", "chunk_overlap", "masking")
         return any(getattr(self._config, f) != getattr(config, f) for f in fields)
 
     @contextmanager
-    def settings_slot(self) -> Iterator[bool]:
-        """Reserve the writer and model loader through apply and rollback."""
+    def settings_slot(self, stops: Callable[[], bool] = lambda: False) -> Iterator[bool]:
+        """Reserve the writer and model loader through apply and rollback.
+
+        Where the change ``stops`` what is being done to the index, because it makes that useless, the work ends for it.
+        If the change isn't saved in the end, the work goes on.
+        """
         with ExitStack() as stack:
-            for lock in (self._vectors_turn, self._index_write_lock, LOAD_LOCK):
+            for lock in (self._settings_turn, self._vectors_turn, self._index_write_lock, LOAD_LOCK):
                 # Allow a short handoff between batches, never queue behind a build.
                 if not lock.acquire(timeout=0.05):
-                    yield False
-                    return
+                    if lock is self._settings_turn or not (self._halted or stops()):
+                        yield False
+                        return
+                    if not self._halted:
+                        self._halted = True
+                        stack.callback(self._go_on)
+                    if not lock.acquire(timeout=WAIT_FOR_STOP):
+                        yield False
+                        return
                 stack.callback(lock.release)
             yield True
 
-    def reconfigure(self, config: HybridConfig, rebuild: bool | None = None) -> bool:
-        with self._mutating_index():
-            return self._reconfigure(config, rebuild)
+    def _go_on(self) -> None:
+        self._halted = False
+        if not self._closed.is_set() and self._missing_or_empty():
+            self.start_loading(build=not self._chunks, on_index_changed=self._on_index_changed)
 
-    def _reconfigure(self, config: HybridConfig, rebuild: bool | None = None) -> bool:
+    def _missing_or_empty(self) -> bool:
+        return bool(self._missing()) or not self._chunks and bool(self._stored.list())
+
+    def reconfigure(self, config: HybridConfig, rebuild: bool | None = None, later: bool = False) -> bool:
+        with self._mutating_index():
+            return self._reconfigure(config, rebuild, later)
+
+    def _reconfigure(self, config: HybridConfig, rebuild: bool | None = None, later: bool = False) -> bool:
         """Apply a new retrieval config and rebuild indexes if needed.
 
+        With ``later`` the index stays as it is, because ``start_over`` or the config before comes next.
         Returns True if a rebuild was triggered.
         """
         with self._index_lock:
@@ -1408,6 +1695,8 @@ class HybridRetrievalEngine:
             if rebuild_needed and rebuild is False and self._chunks:
                 raise _ReconfigurationRejected("Index-affecting changes require rebuilding the index")
             self._config = config
+            if previous.masking != config.masking and not later:  # Nobody searches the other texts while the index is made again.
+                self._reset_index_data()
 
             # A hosted model holds a copy of the API key, which may have been changed or removed.
             if (
@@ -1463,6 +1752,8 @@ class HybridRetrievalEngine:
                                            f"documents retained. {help_text}")
 
         previous_models.clear()  # A rebuild takes long. Do not hold a replaced model meanwhile.
+        if later:
+            return False
 
         if rebuild is True or (rebuild is None and rebuild_needed):
             if not self.load_index():
@@ -2035,13 +2326,19 @@ class HybridRetrievalEngine:
     ) -> None:
         # Serialize mutations and mark both boundaries. Queries may run while
         # an index is being built, but must never reuse its old ordinal scores.
+        if self._loader_building:
+            return  # The loader reads the documents as they are now, and starts again when one was deleted.
         with self._index_write_lock:
+            unsplit = list(self.unsplit)
             if on_progress is not None or not self._apply_deletion(vectors):
+                unsplit = []  # This tries all of them.
                 with self._no_questions() if not vectors else nullcontext(), self._mutating_index():
                     self._build_index(on_progress, vectors or not self._words_first())
                     self._vectors_added()
             while self._indexed_source_hashes and (added := self._waiting()):
-                self._take_in(added, vectors or not self._words_first())
+                self._take_in(added, vectors or not self._words_first(), name_failures=True)
+            self._split_again(unsplit, vectors or not self._words_first())
+        self._built()
 
     def _apply_deletion(self, vectors: bool) -> bool:
         """Keep the index when the only change since the last build is one missing document."""
@@ -2085,6 +2382,8 @@ class HybridRetrievalEngine:
         graph_screener = self._graph_source_screener()
         snapshot_revision = graph_screener.screening_revision()
         snapshot_policy = graph_screener.policy()
+        if not self._mask_all():
+            return
         text_change = self._last_text_change()[0]
 
         def snapshot_is_current() -> bool:
@@ -2098,11 +2397,11 @@ class HybridRetrievalEngine:
             An added document or a trust change does not stop it. The delete
             or replace that stopped it runs its own rebuild.
             """
-            if len(self._still_stored(docs)) == len(docs):
+            if len(self._still_stored(docs)) == len(docs) and not self._stops_now:
                 return False
             with self._index_lock:
                 self._reset_index_data()
-            print("HybridRetrievalEngine: a document was deleted or replaced during the build; the build stopped")
+            print("HybridRetrievalEngine: the documents or settings changed during the build; the build stopped")
             emit("build_stopped", 0, len(docs))
             return True
 
@@ -2113,9 +2412,7 @@ class HybridRetrievalEngine:
         # documents deleted since. Remove them first: an empty corpus saves
         # nothing, and a build without a graph or trees does not overwrite
         # the old graph and tree files.
-        persistence = self._get_persistence()
-        if persistence:
-            persistence.delete_index("default")
+        self._delete_saved()
         print(f"HybridRetrievalEngine: Building index for {len(docs)} documents...")
 
         def emit(stage: str, current: int, total: int) -> None:
@@ -2140,9 +2437,11 @@ class HybridRetrievalEngine:
 
         self._chunks = []
         corpus_texts: list[str] = []
+        tokenized: list[list[str]] = []
 
         for idx, doc in enumerate(docs):
             emit("chunking_documents", idx, len(docs))
+            self._words_done = ((len(docs) + idx) // 2 if self.masks else idx, len(docs))
             # The semantic chunker sends the text to the embedder.
             if snapshot_stopped():
                 return
@@ -2150,13 +2449,14 @@ class HybridRetrievalEngine:
                 print(f"HybridRetrievalEngine: Skipping empty document: {doc.title}")
                 continue
 
-            chunks = cut_passages(doc, chunker, self._config.chunk_size, self._fits)
+            chunks = self._cut(doc, chunker, name_failures=True)
             print(
                 f"HybridRetrievalEngine: Processing '{doc.title}' -> {len(chunks)} chunks"
             )
             for chunk in chunks:
                 self._chunks.append((doc.id, chunk))
                 corpus_texts.append(searched_text(chunk))
+                tokenized.append(self._tokenize(corpus_texts[-1]))
 
         self._chunked_without_embedder = self._embedder is None
         emit("chunking_documents", len(docs), len(docs))
@@ -2203,7 +2503,7 @@ class HybridRetrievalEngine:
 
         emit("building_sparse_index", 0, 1)
 
-        self._tokenized_corpus = [self._tokenize(text) for text in corpus_texts]
+        self._tokenized_corpus = tokenized
 
         self._bm25 = WordIndex(self._tokenized_corpus)
 
@@ -2337,6 +2637,22 @@ class HybridRetrievalEngine:
             save()
 
     @property
+    def _stops_now(self) -> bool:
+        return self._halted or self._closed.is_set() and threading.current_thread() is self._loader
+
+    def _mask_all(self) -> bool:
+        """Mask the documents before the index is made from them, which is half of the work. False when that was stopped."""
+        documents = self._stored.list() if self.masks else []
+        for number, document in enumerate(documents):
+            if self._stops_now:
+                with self._index_lock:
+                    self._reset_index_data()
+                return False
+            self._words_done = (number // 2, len(documents))
+            self._masked.view.masked(document)
+        return True
+
+    @property
     def can_publish_words(self) -> bool:
         """Whether an upload can publish its passages before encoding them."""
         return self._words_first()
@@ -2381,10 +2697,12 @@ class HybridRetrievalEngine:
             # Wait for a loading model here, not while others wait for the write lock.
             self._init_models()
             vectors = not (self.loading() and self._words_first())  # The loader reads what has no vector yet.
+        docs = [self.as_searched(doc) for doc in docs]
         with self._index_write_lock:
             if self._loader_building and not self._indexed_source_hashes:
                 return  # The build that is about to start reads the store, with these documents.
             waiting = self._waiting(docs)
+            unsplit = self.unsplit.keys() - {doc.id for doc in waiting}
             while waiting:
                 try:
                     self._take_in(waiting, vectors)
@@ -2393,6 +2711,8 @@ class HybridRetrievalEngine:
                     raise
                 # Nothing is left after a delete or a replacement came in between: the next build starts over.
                 waiting = self._waiting() if self._indexed_source_hashes else []
+            if unsplit:
+                self._split_again(unsplit, vectors)
 
     def _waiting(self, docs: Iterable[Document] = ()) -> list[Document]:
         """Stored documents to index, in stored order: new, replaced, or one of ``docs`` and still as given there."""
@@ -2418,7 +2738,7 @@ class HybridRetrievalEngine:
         return [Document(doc.id, doc.title, doc.text, dict(doc.metadata)) for doc in odd
                 if indexed.get(doc.id) != hashes[doc.id] or given.get(doc.id) == doc.text]
 
-    def _take_in(self, docs: list[Document], with_vectors: bool = True) -> None:
+    def _take_in(self, docs: list[Document], with_vectors: bool = True, name_failures: bool = False) -> None:
         """Put these documents into the index, in the place a full build gives them.
 
         Reading and embedding them comes first. Search goes on with the index as it was meanwhile.
@@ -2435,9 +2755,8 @@ class HybridRetrievalEngine:
             # A semantic chunker sends the text to the embedder, so not that of a document deleted meanwhile (#209).
             stored = self._docs.get(doc.id)
             if stored is not None and stored.text == doc.text:
-                cut[doc.id] = ([(doc.id, chunk) for chunk in cut_passages(doc, chunker, self._config.chunk_size, self._fits)]
-                               if doc.text.strip() else [])
-        docs = [doc for doc in docs if doc.id in cut and not self._same_as_indexed(doc, cut[doc.id], with_vectors)]
+                cut[doc.id] = [(doc.id, chunk) for chunk in self._cut(doc, chunker, name_failures)]
+        docs = [doc for doc in docs if doc.id in cut and not self._failed_again(doc) and not self._same_as_indexed(doc, cut[doc.id], with_vectors)]
         if not docs:
             self._drop_index_if_stale(self._indexed_source_hashes)
             return
@@ -2506,7 +2825,7 @@ class HybridRetrievalEngine:
         if self._persist_path:
             if replaced or first:
                 # The saved files hold titles and headings of the text that was replaced, maybe before this start.
-                self._get_persistence().delete_index("default")
+                self._delete_saved()
                 if first or (with_vectors and self._embeddings is not None and self._embeddings.nbytes <= SAVE_AT_ONCE_BYTES):
                     self.save_index()
                     return
@@ -2586,6 +2905,11 @@ class HybridRetrievalEngine:
         finally:
             with self._index_lock:
                 self._taking_in = False
+
+    def _failed_again(self, doc: Document) -> bool:
+        """True when this text could not be cut and the index has no passage of it, as before."""
+        return (doc.id in self.unsplit and not self._doc_rows(doc.id)
+                and self._indexed_source_hashes.get(doc.id) == self.compute_content_hash(doc.text))
 
     def _same_as_indexed(self, doc: Document, passages: list[tuple[str, Chunk]], with_vectors: bool = True) -> bool:
         """True when the index has this very document, so that indexing it again would change nothing."""
@@ -2728,6 +3052,24 @@ class HybridRetrievalEngine:
             self._save_timer.daemon = True
             self._save_timer.start()
 
+    def _delete_saved(self) -> None:
+        """Who changes a document is told when this fails. The loader goes on, because search needs the new index, and ``Leftovers`` tries again."""
+        try:
+            if persistence := self._get_persistence():
+                persistence.delete_index("default")
+            self.saved_index_stays = False
+        except OSError as error:
+            if threading.current_thread() is not self._loader:
+                raise
+            self.saved_index_stays = True
+            print(f"Warning: the old index was not deleted: {type(error).__name__}")
+
+    def delete_saved_again(self) -> None:
+        """Raises when it fails again. The index in use is saved anew."""
+        with self._index_write_lock:
+            self._delete_saved()
+            self._save_soon()
+
     def _get_persistence(self):
         """Lazy-load persistence manager."""
         if self._index_persistence is None and self._persist_path:
@@ -2736,8 +3078,8 @@ class HybridRetrievalEngine:
             with self._index_lock:
                 if self._index_persistence is None:
                     self._index_persistence = IndexPersistence(self._persist_path)
-                    if isinstance(self._docs, DocumentStore):
-                        self._docs.register_index(self._persist_path, self._index_persistence.delete_index)
+                    if isinstance(self._stored, DocumentStore):
+                        self._stored.register_index(self._persist_path, self._index_persistence.delete_index)
         return self._index_persistence
 
     def _still_stored(self, docs: list[Document]) -> list[Document]:
@@ -2774,6 +3116,8 @@ class HybridRetrievalEngine:
             # Rebuild legacy persisted chunks with reconstructed/invalid spans.
             "chunking_version": "source_spans_v2",
         }
+        if self.masks:
+            config_dict["masking"] = self._config.masking
         config_str = json.dumps(config_dict, sort_keys=True)
         config_hash = hashlib.sha256(config_str.encode()).hexdigest()[:16]
 
@@ -2884,6 +3228,12 @@ class HybridRetrievalEngine:
         if not persistence:
             return False
 
+        # Without reading the documents, which can take long.
+        if not persistence.is_valid(index_name, None, self._compute_versions({})[1]):
+            persistence.remove_legacy_sparse_files(index_name)
+            print("HybridRetrievalEngine: Saved index missing or made with other settings, will rebuild")
+            return False
+
         revision = self._docs.get_revision()
         change, _ = self._last_text_change()
         docs = [Document(doc.id, doc.title, doc.text, dict(doc.metadata)) for doc in self._docs.list()]
@@ -2918,10 +3268,13 @@ class HybridRetrievalEngine:
                 self._corpus_version = corpus_version
                 self._config_hash = config_hash
                 self._indexed_source_hashes = source_hashes
+                # The file says nothing of a document that could not be cut.
+                self.unsplit = dict.fromkeys({doc.id for doc in docs if doc.text.strip()} - {doc_id for doc_id, _ in chunks}, "")
                 self._checked_revision = revision
                 self._text_change = change
                 self._no_vector = []
                 self._chunked_without_embedder = False
+            persistence.take_over(index_name, corpus_version)
             print(f"HybridRetrievalEngine: Loaded dense index ({len(chunks)} chunks)")
         except Exception as e:
             print(f"HybridRetrievalEngine: Failed to load dense index: {e}")
@@ -3060,6 +3413,7 @@ class HybridRetrievalEngine:
                     self._index_building = self._index_mutation_depth > 0
                     if not self._index_building:
                         self.increment_corpus_version()
+                        self._words_are_in()
                         # One writer may have published several waiting files, or rebuilt after a delete.
                         if self._replacements:
                             for token, key in list(self._replacement_ids.items()):
@@ -3357,7 +3711,7 @@ class HybridRetrievalEngine:
             from .source_screening import SourceScreener
 
             # Not wired to an orchestrator yet: screen with the default policy.
-            screener = SourceScreener(self._docs)
+            screener = SourceScreener(self._stored)
         return screener
 
     def get_document_trees(self) -> dict[str, DocumentTree]:
@@ -3853,7 +4207,7 @@ class HybridRetrievalEngine:
         on_progress: Callable[[str, float], None] | None = None,
     ) -> list[RetrievalResult]:
         """Retrieve against one index generation. Start again when the index changed meanwhile, for a limited time."""
-        if self._waited_already():
+        if self._waited_already() or self._loader_building and top_k > 0:
             return self._give_up()
         interrupted = False
         give_up = float("inf")
@@ -3886,6 +4240,8 @@ class HybridRetrievalEngine:
                 return results
             except _IndexChangedDuringQuery:
                 interrupted = True  # So the next try waits for the build.
+                if self._loader_building:
+                    return self._give_up()
                 give_up = min(give_up, time.monotonic() + WAIT_FOR_FILE)
                 # A delete can stop a build and start its own, so one more try is not always enough.
                 if attempt and time.monotonic() >= give_up:
@@ -3919,7 +4275,7 @@ class HybridRetrievalEngine:
             with self._index_lock:
                 if token not in self._replacement_ids:
                     return
-                current = self._docs.get(doc.id)
+                current = self._stored.get(doc.id)
                 if current is None or current.text != doc.text:
                     del self._replacement_ids[token]
                 else:
@@ -3996,7 +4352,7 @@ class HybridRetrievalEngine:
         while self._preparing and not self._building_graph:
             await asyncio.sleep(0.01)
         give_up = time.monotonic() + WAIT_FOR_FILE
-        while built and self._index_building and time.monotonic() < give_up:
+        while built and self._index_building and not self._loader_building and time.monotonic() < give_up:
             await asyncio.sleep(0.002)
 
     @asynccontextmanager
@@ -4072,8 +4428,9 @@ class HybridRetrievalEngine:
             with self._index_lock:
                 self._check_index_generation(generation)
                 rows_of = {doc_id: self._doc_rows(doc_id) for doc_id in masked}
+                versions = self._indexed_versions()
                 replaced = {row for doc_id, rows in rows_of.items() for row in rows
-                            if self._indexed_source_hashes.get(doc_id) != masked[doc_id].version}
+                            if versions.get(doc_id) != masked[doc_id].version}
                 if replaced:  # Their new text is not in the index yet, and what is masked in the old one is not known.
                     allowed_indices = (set(range(len(self._chunks))) if allowed_indices is None else allowed_indices) - replaced
                     unread -= replaced
@@ -4340,7 +4697,7 @@ class HybridRetrievalEngine:
                             start_char=chunk.start_char,
                             end_char=chunk.end_char,
                             source_document_id=doc.id,
-                            source_digest=digest,
+                            source_digest=self._stored_digest(doc_id, digest),
                         )
                     )
 
@@ -4420,7 +4777,7 @@ class HybridRetrievalEngine:
 
     def get_readiness_snapshot(self) -> dict[str, Any]:
         """Return non-invasive retrieval readiness facts."""
-        docs = self._docs.list()
+        docs = self._stored.list()
         chunk_count = len(self._chunks)
         embedding_count = chunk_count - len(self._missing())
         sparse_ready = bool(self._bm25 and self._tokenized_corpus)

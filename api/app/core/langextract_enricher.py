@@ -2,6 +2,8 @@
 
 
 import json
+import re
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
@@ -9,8 +11,22 @@ from typing import Any
 
 from ..schemas.config import AppConfig, ProviderConfig, is_local_provider_url
 from .langextract_profiles import resolve_profile
+from .own_files import OwnFiles
 from .paths import get_data_dir
+from .persistence import _atomic_write_text
 from .providers import DAMAGED_KEY, key_is_whole, resolve_provider_api_key
+
+
+# A document from an imported library can have another id. Of such a file the content decides.
+_NAMES = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json")
+_FIELDS = {"document_id", "title", "created_at", "status", "profile", "model_source", "model_id", "provider", "entities_count",
+           "relations_count", "claims_count", "warnings_count", "error", "synthetic_sections", "raw"}
+
+
+def _documents(name: str, data: Any) -> set[str] | None:
+    """The document of a file. None if it hasn't exactly the fields that ``_persist_langextract_artifact`` writes, for the document it is named after."""
+    ours = isinstance(data, dict) and data.keys() == _FIELDS and f"{data['document_id']}.json" == name
+    return {str(data["document_id"])} if ours else None
 
 
 class LangExtractEnricher:
@@ -22,6 +38,8 @@ class LangExtractEnricher:
         self._data_dir = Path(data_dir) if data_dir else get_data_dir()
         self._artifact_dir = self._data_dir / "extractions"
         self._artifact_dir.mkdir(parents=True, exist_ok=True)
+        # With sorted keys, every file that ``persist_artifact`` writes begins like this.
+        self._own = OwnFiles(self._artifact_dir, _NAMES, _documents, atomic=True, readable=re.compile(r"(?s).+\.json"), begins='{\n  "claims_count": ')
 
     def is_enabled(
         self,
@@ -328,7 +346,9 @@ class LangExtractEnricher:
 
     def persist_artifact(self, doc_id: str, payload: dict[str, Any]) -> Path:
         path = self.artifact_path(doc_id)
-        path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        text = json.dumps(payload, indent=2, sort_keys=True)
+        with self._own.saving(path.name, text) as begin:
+            _atomic_write_text(path, text, begin)
         return path
 
     def delete_artifact(self, doc_id: str) -> None:
@@ -337,11 +357,14 @@ class LangExtractEnricher:
         # Ids from an imported store are arbitrary strings. Never unlink outside the directory.
         if path.name != f"{doc_id}.json" or path.parent != self._artifact_dir:
             return
-        path.unlink(missing_ok=True)
+        self._own.delete_one(path.name)
+
+    def take_over(self, stored: Callable[[], set[str]]) -> None:
+        """Files of an earlier version for these documents belong to this installation."""
+        self._own.take_over(stored)
 
     def delete_all_artifacts(self) -> None:
-        for path in self._artifact_dir.glob("*.json"):
-            path.unlink(missing_ok=True)
+        self._own.delete(similar="*.json")
 
     def _build_examples(self, profile: dict[str, Any], example_cls: Any, extraction_cls: Any) -> list[Any]:
         examples: list[Any] = []

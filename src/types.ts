@@ -650,6 +650,7 @@ export type MonitoringSnapshot = {
 
 export type QueryResponse = {
     answer: string;
+    not_ready?: { ready: boolean; step?: "words" | "meaning"; done?: number; total?: number } | null;
     chunks: ChunkOut[];
     sources?: Array<{
         id: string;
