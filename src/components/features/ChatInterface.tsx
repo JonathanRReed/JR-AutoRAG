@@ -53,7 +53,7 @@ import type { CitationSource } from "./AnswerMarkdown";
 import { DocumentScope, comparisonPrompt, isReady, isSearchable } from "./DocumentScope";
 import { OriginalPage, type ReadPage } from "./OriginalPage";
 import { PresetSelector } from "./PresetSelector";
-import { ConfidenceIndicator } from "./ConfidenceIndicator";
+import { ConfidenceIndicator, hasPercentage } from "./ConfidenceIndicator";
 import { QueryModeToggle } from "./QueryModeToggle";
 import { FlaggedSourcesNote, RedactionNote, TrustLabel, WithheldSourcesNotice, type SetDocumentTrust } from "./SourceScreening";
 import { formatSourceScore } from "@/lib/utils";
@@ -927,6 +927,9 @@ function WhyAnswerPanel({
     const citationStep = steps.find(step => step.name === "citation_verification");
     const confidence = queryResult?.confidence?.overall;
     const confidencePercent = typeof confidence === "number" ? Math.round(confidence * 100) : null;
+    const confidenceText = typeof confidence !== "number" ? null
+        : hasPercentage(confidence, queryResult?.confidence?.measured) ? `${confidencePercent}%`
+        : confidence < 0.5 ? "Low" : "Medium";
     const grounding = queryResult?.grounding;
     // Without a search there is nothing to say about the evidence.
     const notSearched = !isQuerying && queryResult?.metrics?.mode === "index_rebuilding";
@@ -975,7 +978,7 @@ function WhyAnswerPanel({
                     </div>
                 </div>
                 <Badge variant={noEvidence ? "destructive" : confidencePercent !== null && confidencePercent < 50 ? "secondary" : "outline"} className="font-mono tabular-nums">
-                    {notSearched ? "Not searched" : noEvidence ? "No evidence" : confidencePercent !== null ? `${confidencePercent}%` : isQuerying ? "Streaming" : "Ready"}
+                    {notSearched ? "Not searched" : noEvidence ? "No evidence" : confidenceText ?? (isQuerying ? "Streaming" : "Ready")}
                 </Badge>
             </div>
 
@@ -1643,11 +1646,11 @@ export function ChatInterface({
                     <div className="pt-1">
                         <ConfidenceIndicator
                             confidence={queryResult.confidence.overall}
+                            measured={queryResult.confidence.measured}
                             factors={queryResult.confidence.factors}
                             hallucinationPass={queryResult.confidence.hallucination_pass}
                             evidenceContractPass={queryResult.confidence.evidence_contract_pass}
                             cappedBy={queryResult.confidence.capped_by}
-                            uncapped={queryResult.confidence.uncapped}
                             reason={queryResult.confidence.reason}
                         />
                     </div>

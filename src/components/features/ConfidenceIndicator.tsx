@@ -17,8 +17,8 @@ interface ConfidenceIndicatorProps {
     evidenceContractPass?: boolean | null;
     /** Checks that lowered the score, from the API's `capped_by` */
     cappedBy?: string[];
-    /** Score before any cap was applied */
-    uncapped?: number;
+    /** False when nobody measured how often this model is right. Then there is a word and no percentage. */
+    measured?: boolean;
     /** Why the score was set, present when no model produced the answer */
     reason?: string;
     abstained?: boolean;
@@ -98,15 +98,19 @@ function joinNames(names: string[]): string {
 }
 
 /** One plain sentence naming what lowered the score, or null when nothing did. */
-export function describeCaps(cappedBy: string[] | undefined, uncapped: number | undefined): string | null {
+export function describeCaps(cappedBy: string[] | undefined): string | null {
     const caps = cappedBy ?? [];
     if (caps.length === 0) return null;
-    const from = typeof uncapped === "number" ? ` from ${Math.round(uncapped * 100)}%` : "";
     const checks = caps.filter(cap => cap !== "no_generator").map(cap => CAP_NAMES[cap] ?? cap.replace(/_/g, " "));
     if (caps.includes("no_generator")) {
-        return `Set to 0%${from} because no model produced this answer.`;
+        return "Set to 0% because no model produced this answer.";
     }
-    return `Lowered${from} by ${joinNames(checks)}.`;
+    return `Lowered by ${joinNames(checks)}.`;
+}
+
+/** A percentage says how often answers like this are right, so it needs a measurement. 0 means that no model answered. */
+export function hasPercentage(confidence: number, measured: boolean | undefined): boolean {
+    return measured !== false || confidence === 0;
 }
 
 function getConfidenceLevel(score: number): ConfidenceLevel {
@@ -125,7 +129,7 @@ export function ConfidenceIndicator({
     abstentionReason,
     compact = false,
     cappedBy,
-    uncapped,
+    measured,
     reason,
 }: ConfidenceIndicatorProps) {
     const noGenerator = Boolean(cappedBy?.includes("no_generator")) || (confidence === 0 && Boolean(reason));
@@ -134,19 +138,20 @@ export function ConfidenceIndicator({
         if (noGenerator) return "no_generator";
         return getConfidenceLevel(confidence);
     }, [confidence, abstained, noGenerator]);
-    const capLine = describeCaps(cappedBy, uncapped);
+    const capLine = describeCaps(cappedBy);
     const config = CONFIDENCE_LEVELS[level];
     const Icon = config.Icon;
     const percentage = Math.round(confidence * 100);
+    const shown = hasPercentage(confidence, measured) ? `${percentage}%` : null;
 
     if (compact) {
         return (
             <div
                 className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium tabular-nums ${config.bgColor} ${config.color}`}
-                title={abstained ? `${config.label}: ${abstentionReason || "Insufficient evidence"}` : `${config.label}: ${percentage}%`}
+                title={abstained ? `${config.label}: ${abstentionReason || "Insufficient evidence"}` : [config.label, shown].filter(Boolean).join(": ")}
             >
                 <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{abstained ? "Abstained" : `${percentage}%`}</span>
+                <span>{abstained ? "Abstained" : shown ?? config.label}</span>
             </div>
         );
     }
@@ -163,7 +168,7 @@ export function ConfidenceIndicator({
                     </span>
                 </div>
                 <span className={`font-mono text-lg font-semibold tabular-nums tracking-tight ${config.color}`}>
-                    {abstained ? "N/A" : `${percentage}%`}
+                    {abstained ? "N/A" : shown}
                 </span>
             </div>
 
@@ -183,7 +188,7 @@ export function ConfidenceIndicator({
                 </div>
             )}
 
-            {!abstained && (
+            {!abstained && shown && (
                 <div className="mb-4 h-1.5 overflow-hidden rounded-full bg-muted">
                     <div
                         className={`h-full rounded-full transition-[width] duration-200 ease-[var(--ease-out)] ${config.barColor}`}

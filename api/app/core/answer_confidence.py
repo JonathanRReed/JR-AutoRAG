@@ -4,7 +4,8 @@ The reflection score is a heuristic about answer shape (length, citations,
 overlap with context). It does not know whether the hallucination firewall or
 the evidence contract passed, so on its own it can report full confidence for
 an answer that a verification check rejected. This module caps the reflection
-score by the checks that ran, so every response path reports the same thing.
+score by the checks that ran. Keep that score separate from what we show.
+The display ceiling is applied only after the pipeline has chosen its answer.
 """
 
 from __future__ import annotations
@@ -58,6 +59,17 @@ def cap_confidence(
     return capped, capped_by
 
 
+# The most that is shown, by local model. Of 240 questions set aside for this, gemma4:e4b was right in 127 of the
+# 160 answers shown at 0.7. Nothing that was tried told surer answers apart well enough to show more.
+MEASURED = {"gemma4:e4b": 0.7}
+UNMEASURED = 0.5
+
+
+def _display_score(decision_score: float, generator_model: str | None) -> float:
+    """Limit the displayed estimate without changing reflection or verification."""
+    return min(decision_score, MEASURED.get(generator_model or "", UNMEASURED))
+
+
 def build_confidence_block(
     *,
     reflection_confidence: float | None,
@@ -67,6 +79,7 @@ def build_confidence_block(
     evidence_contract_pass: bool | None = None,
     no_generator_reason: str | None = None,
     extra: dict[str, Any] | None = None,
+    generator_model: str | None = None,
 ) -> dict[str, Any]:
     """Return the response ``confidence`` block.
 
@@ -79,7 +92,7 @@ def build_confidence_block(
         if reflection_confidence is not None
         else DEFAULT_REFLECTION_CONFIDENCE
     )
-    overall, capped_by = cap_confidence(
+    decision_score, capped_by = cap_confidence(
         uncapped,
         hallucination_pass=hallucination_pass,
         evidence_contract_pass=evidence_contract_pass,
@@ -89,10 +102,12 @@ def build_confidence_block(
     if no_generator_reason is not None:
         # Named even when the score was already 0: readers use it to tell that no model answered.
         capped_by.append(CAPPED_BY_NO_GENERATOR)
-        overall = 0.0
+        decision_score = 0.0
         block["reason"] = no_generator_reason
     block.update({
-        "overall": overall,
+        "decision_score": decision_score,
+        "overall": _display_score(decision_score, generator_model),
+        "measured": generator_model in MEASURED,
         "factors": dict(factors),
         "hallucination_pass": hallucination_pass,
         "evidence_contract_pass": evidence_contract_pass,
@@ -104,13 +119,21 @@ def build_confidence_block(
     return block
 
 
-def recap_cached_confidence(block: Any) -> Any:
+def recap_cached_confidence(block: Any, *, generator_model: str | None = None) -> Any:
     """Apply caps to a confidence block cached before caps existed.
 
-    Blocks that already carry ``capped_by`` are returned unchanged.
+    Reapply the current display ceiling even to a previously capped answer.
     """
-    if not isinstance(block, dict) or "capped_by" in block or "overall" not in block:
+    if not isinstance(block, dict) or "overall" not in block:
         return block
+    if "capped_by" in block:
+        decision = block.get("decision_score", block["overall"])
+        if not isinstance(decision, (int, float)):
+            return block
+        shown = _display_score(decision, generator_model)
+        if "decision_score" in block and block["overall"] == shown:
+            return block
+        return {**block, "decision_score": decision, "overall": shown, "measured": generator_model in MEASURED}
     extra = {
         key: value
         for key, value in block.items()
@@ -121,11 +144,12 @@ def recap_cached_confidence(block: Any) -> Any:
         factors=block.get("factors") or {},
         hallucination_pass=block.get("hallucination_pass"),
         evidence_contract_pass=block.get("evidence_contract_pass"),
+        generator_model=generator_model,
         extra=extra,
     )
 
 
-def recap_cached_result(result: dict[str, Any]) -> dict[str, Any]:
+def recap_cached_result(result: dict[str, Any], *, generator_model: str | None = None) -> dict[str, Any]:
     """Apply caps to a cached query result in place and return it.
 
     The response carries the score twice, as ``confidence.overall`` and as
@@ -134,7 +158,7 @@ def recap_cached_result(result: dict[str, Any]) -> dict[str, Any]:
     """
     if "confidence" not in result:
         return result
-    recapped = recap_cached_confidence(result["confidence"])
+    recapped = recap_cached_confidence(result["confidence"], generator_model=generator_model)
     result["confidence"] = recapped
     metrics = result.get("metrics")
     if isinstance(recapped, dict) and isinstance(metrics, dict) and "answer_confidence" in metrics:

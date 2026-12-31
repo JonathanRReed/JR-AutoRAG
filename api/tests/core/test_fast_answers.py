@@ -50,7 +50,7 @@ def fixed_window(monkeypatch):
     monkeypatch.setenv("OLLAMA_CONTEXT_LENGTH", "16384")
 
 
-async def replay(tmp_path, monkeypatch, case, stream=False, preset=None):
+async def replay(tmp_path, monkeypatch, case, stream=False, preset=None, model="test"):
     monkeypatch.setattr("app.core.orchestrator.new_boundary", lambda: "FIXED_BOUNDARY")
     monkeypatch.setattr("app.core.retrieval_evaluator.new_boundary", lambda: "FIXED_BOUNDARY")
     respx.post(URL + "/api/show").respond(json={"parameters": "num_ctx 16384"})
@@ -67,10 +67,13 @@ async def replay(tmp_path, monkeypatch, case, stream=False, preset=None):
     settings = RETRIEVAL_PRESETS[preset] if preset else RetrievalDefaults()
     config = AppConfig(retrieval=settings.model_copy(update={"embedding_model": "", "use_reranking": False}))
     pipeline.set_planner(SmartPlanner(config))
-    pipeline.rebuild(config, provider=OllamaProvider(URL, "test"))
+    pipeline.rebuild(config, provider=OllamaProvider(URL, model))
     tokens = []
     result = await pipeline.answer(CASES[case][0], on_token=tokens.append if stream else None)
 
+    if result.get("confidence") and "answer_confidence" in result["metrics"]:
+        trace = next(t for t in pipeline._telemetry.list() if t.id == result["trace_id"])
+        assert trace.metrics["answer_confidence"] == result["confidence"]["overall"]
     return calls, result, tokens
 
 
@@ -109,7 +112,9 @@ async def test_default_requests(tmp_path, monkeypatch, case, stream):
     assert [c["status"] for c in result["claim_verifications"]] == ["supported" if supported else "unsupported"] * count
     assert steps["verification"]["flagged_claims_count"] == (0 if supported else 1)
     assert result["confidence"]["capped_by"] == ([] if supported else ["hallucination_check"])
-    assert result["confidence"]["overall"] == {"plain": 0.7, "hard": 1.0, "refusal": 0.4, "unsupported": 0.4}[case]
+    assert result["confidence"]["overall"] == (0.5 if supported else 0.4)
+    assert result["metrics"]["answer_confidence"] == result["confidence"]["overall"]
+    assert result["confidence"]["decision_score"] == {"plain": 0.7, "hard": 1.0, "refusal": 0.4, "unsupported": 0.4}[case]
     assert steps["reflection"]["issues"] == {
         "plain": ["Answer is very short"],
         "refusal": ["Some uncertainty detected (1 markers)", "No citations in answer despite having evidence"],
@@ -219,3 +224,40 @@ async def test_free_prose_plan_and_failed_evaluation_use_local_rules():
     chunks = [EvidenceChunk("alpha", "Alpha schedule", DOCS[0][2], 1)]
     result = await evaluator.evaluate(question, chunks, provider, prefer_no_think=True)
     assert result == evaluator.evaluate_heuristic(question, chunks)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_display_ceiling_cannot_change_requests_sources_or_decisions(tmp_path, monkeypatch):
+    from app.core import answer_confidence
+
+    # The two stores have different creation times. Keep their passage scores identical.
+    monkeypatch.setattr(
+        "app.core.hybrid_retrieval.HybridRetrievalEngine._apply_recency_boost",
+        lambda self, results, recency_weight, half_life_days: results,
+    )
+
+    def behavior(run):
+        calls, result, tokens = run
+        steps = [(s["name"], s["status"]) for s in result["steps"]]
+        return (
+            calls, result["answer"], tokens, result["sources"], result["chunks"], steps,
+            result["claim_verifications"], result["confidence"]["decision_score"],
+        )
+
+    (tmp_path / "limited").mkdir()
+    (tmp_path / "original").mkdir()
+    limited = await replay(tmp_path / "limited", monkeypatch, "hard", stream=True)
+    monkeypatch.setattr(answer_confidence, "_display_score", lambda score, model: score)
+    original = await replay(tmp_path / "original", monkeypatch, "hard", stream=True)
+    assert limited[1]["confidence"]["overall"] == 0.5
+    assert original[1]["confidence"]["overall"] == 1.0
+    assert behavior(limited) == behavior(original)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_measured_model_uses_the_same_ceiling_in_the_answer_and_trace(tmp_path, monkeypatch):
+    _, result, _ = await replay(tmp_path, monkeypatch, "hard", model="gemma4:e4b")
+    assert result["confidence"]["decision_score"] == 1.0
+    assert result["confidence"]["overall"] == result["metrics"]["answer_confidence"] == 0.7

@@ -345,7 +345,7 @@ describe("chat answer with screening fields", () => {
         };
         await renderChat(result);
         expect(container.querySelector('[data-testid="confidence-caps"]')!.textContent).toBe(
-            "Lowered from 86% by the hallucination check.",
+            "Lowered by the hallucination check.",
         );
     });
 });
@@ -357,10 +357,9 @@ describe("confidence indicator", () => {
             hallucinationPass: false,
             evidenceContractPass: false,
             cappedBy: ["hallucination_check", "evidence_contract"],
-            uncapped: 0.92,
         }));
         expect(container.querySelector('[data-testid="confidence-caps"]')!.textContent).toBe(
-            "Lowered from 92% by the hallucination check and the evidence contract.",
+            "Lowered by the hallucination check and the evidence contract.",
         );
         expect(container.textContent).toContain("Low Confidence");
     });
@@ -386,7 +385,6 @@ describe("confidence indicator", () => {
             hallucinationPass: null,
             evidenceContractPass: null,
             cappedBy: [],
-            uncapped: 0.85,
         }));
         expect(container.textContent).not.toContain("Hallucination Check");
         expect(container.textContent).not.toContain("Evidence Contract");
@@ -397,14 +395,21 @@ describe("confidence indicator", () => {
         await render(createElement(ConfidenceIndicator, {
             confidence: 0,
             cappedBy: ["no_generator"],
-            uncapped: 0.5,
             reason: "No generator model is configured, so this answer is a fallback message.",
         }));
         expect(container.textContent).not.toContain("Unknown");
         expect(container.textContent).toContain("No Model Answer");
         const caps = container.querySelector('[data-testid="confidence-caps"]')!;
-        expect(caps.textContent).toContain("Set to 0% from 50% because no model produced this answer.");
+        expect(caps.textContent).toContain("Set to 0% because no model produced this answer.");
         expect(caps.textContent).toContain("No generator model is configured");
+    });
+
+    test("a model that was not measured gets a word and no percentage", async () => {
+        const result = baseResult();
+        result.confidence = { overall: 0.5, measured: false, factors: {}, capped_by: [], uncapped: 1 };
+        await renderChat(result);
+        expect(container.textContent).toContain("Medium Confidence");
+        expect(container.textContent).not.toMatch(/\b(50|100)%/);
     });
 
     test("an older response without caps still renders a 0 score as Unknown", async () => {
