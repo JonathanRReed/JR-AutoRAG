@@ -658,7 +658,8 @@ def closely(path, **how):
 ])
 def test_a_file_with_more_than_can_be_shown_can_not_be_released(tmp_path, text):
     write(tmp_path, a_txt=text)
-    assert not findings.can_be_released(closely(tmp_path / "a.txt", look=True)["found"])
+    found = closely(tmp_path / "a.txt", look=True)["found"]
+    assert found["too_many"] and not findings.can_be_released(found)
 
 
 def test_a_long_sentence_is_shown_whole(tmp_path):
@@ -706,6 +707,15 @@ def test_the_second_look_finds_nothing_that_only_comes_from_taking_out(tmp_path,
     """The words on both sides of a sentence that was shown are no order together, and no sentence gets a paragraph of its own."""
     write(tmp_path, a_txt=text)
     assert findings.can_be_released(closely(tmp_path / "a.txt", look=True)["found"])
+
+
+def test_the_second_look_also_reads_the_text_with_its_masks(monkeypatch):
+    from app.core import pii_detector
+
+    parts = findings.Parts("a.txt", "Boats leave at noon.", ["A title"])
+    assert not findings.something_left(parts, [], False, True)
+    monkeypatch.setattr(pii_detector, "mask_texts", lambda text, *names: [text, *names[:-1], SECOND])
+    assert findings.something_left(parts, [], False, True) and not findings.something_left(parts, [], False, False)
 
 
 def test_what_can_not_be_shown_can_not_be_released(held, monkeypatch):
