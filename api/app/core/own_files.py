@@ -32,6 +32,7 @@ FOLDERS = ("artifacts", "extractions", "indexes", "rag_training_logs")
 # What ``mkstemp`` puts between the name of a file and ".tmp" while an atomic save is not done.
 HALF_SAVED = r"\.[a-z0-9_]{8}\.tmp"
 _LINE = re.compile(r"([+-])([0-9a-f]{64}) ([^/]+)/(.+)")  # "-" marks a file that must go.
+_ANY = "0" * 64  # Instead of a fingerprint: a half-written file. Its name was new, so the name alone tells whose it is.
 _list_lock = threading.RLock()
 
 
@@ -74,30 +75,64 @@ class OwnList:
         self._lock = FileLock(f"{self._path}.lock", timeout=10)
 
     @contextmanager
-    def alone(self) -> Iterator[None]:
-        """No other thread, and no other process of this installation, changes the list meanwhile."""
+    def alone(self) -> Iterator[bool]:
+        """No other thread, and no other process of this installation, changes the list meanwhile. False if other processes might."""
         with _list_lock:
             try:
                 self._lock.acquire()
             except (OSError, NotImplementedError) as error:  # Not every disk can lock. One process is still safe.
                 logger.warning("%s could not be locked: %s", self._path, type(error).__name__)
             try:
-                yield
+                yield self._lock.is_locked
             finally:
                 self._lock.release()
+
+    @contextmanager
+    def saving(self) -> Iterator[Callable[[str], None] | None]:
+        """Around an atomic save, which calls this with the name of its half-written file. A stop then leaves nothing unknown in a linked folder."""
+        if not is_linked(self._folder):
+            yield None
+            return
+        begun: list[str] = []
+
+        def begin(name: str) -> None:
+            begun.append(name)
+            self._add(name, _ANY)
+
+        with self.alone():
+            try:
+                yield begin
+            finally:
+                self.drop(name for name in begun if not os.path.lexists(self._folder / name))
+
+    def remove_half_written(self) -> None:
+        """At the start: what a save left that was killed. Nobody is saving while this holds the lock."""
+        if not (names := {name for name in self.names() if name.endswith(".tmp")}):
+            return
+        with self.alone() as locked:
+            for name in names if locked else ():
+                try:
+                    if plain_file(self._folder / name):
+                        (self._folder / name).unlink(missing_ok=True)
+                    self.drop([name])
+                except OSError as error:  # The next start tries again.
+                    logger.warning("%s could not be deleted: %s", self._folder / name, type(error).__name__)
 
     def note(self, name: str, content: bytes | Path) -> None:
         """Call this before the file is written, with its content or a whole copy of it.
 
         Without a note, the content decides later. In a linked folder nothing else tells whose the file is, so there a failure is raised.
         """
+        self._add(name, _print(content))
+
+    def _add(self, name: str, print_: str) -> None:
         with self.alone():
             try:
                 if self._path.is_symlink():
                     raise OSError(errno.ELOOP, "The list of the app's own files is a link", str(self._path))
                 # The line break in front ends a line that was cut off.
                 with os.fdopen(os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600), "ab") as lines:
-                    lines.write(f"\n{self._line(name, content)}\n".encode())
+                    lines.write(f"\n+{print_} {self._folder.name}/{name}\n".encode())
             except OSError as error:
                 if is_linked(self._folder):
                     raise
@@ -114,7 +149,7 @@ class OwnList:
         try:
             if not stat.S_ISREG(path.lstat().st_mode):
                 return False
-            return _print(path) in prints
+            return _ANY in prints or _print(path) in prints
         except FileNotFoundError:
             return False
         except OSError:
@@ -133,14 +168,20 @@ class OwnList:
         gone = set(names)
         self._change(lambda line, found: None if found[4] in gone else line)
 
+    def drop_gone(self) -> None:
+        """Take off all names without a file. Under the lock, because a name comes into the list before its file is there."""
+        def gone() -> list[str]:
+            return [name for name in self.names() if not os.path.lexists(self._folder / name)]
+
+        if gone():
+            with self.alone():
+                self.drop(gone())
+
     def mark(self, names: Iterable[str] | None = None, why: str = "the disk is not connected") -> None:
         """These files, or all, can't be deleted now. ``finish_deletions`` does it at a later start."""
         marked = None if names is None else set(names)
         logger.warning("Files in %s could not be deleted: %s", self._folder, why)
         self._change(lambda line, found: f"-{line[1:]}" if marked is None or found[4] in marked else line)
-
-    def _line(self, name: str, content: bytes | Path) -> str:
-        return f"+{_print(content)} {self._folder.name}/{name}"
 
     def _mine(self, line: str) -> re.Match[str] | None:
         found = _LINE.fullmatch(line)
@@ -175,10 +216,11 @@ class OwnList:
 
 def finish_deletions(data_dir: Path) -> None:
     """At the start: delete what could not be deleted while its disk was away. ``IndexPersistence`` does it for the index."""
-    for folder in (data_dir / name for name in FOLDERS if name != "indexes"):
-        own = OwnList(folder)
-        done = []
-        for name in own.names("-") if folder.is_dir() else ():
+    for folder in (data_dir / name for name in FOLDERS):
+        own, done = OwnList(folder), []
+        if folder.is_dir():
+            own.remove_half_written()
+        for name in own.names("-") if folder.is_dir() and folder.name != "indexes" else ():
             try:
                 if own.holds(folder / name, "-", strict=True):
                     (folder / name).unlink(missing_ok=True)
@@ -214,6 +256,13 @@ class OwnFiles:
 
     def note(self, name: str, text: str) -> None:
         self._list.note(name, text.replace("\n", os.linesep).encode())
+
+    @contextmanager
+    def saving(self, name: str, text: str) -> Iterator[Callable[[str], None] | None]:
+        """Around the atomic save of this text."""
+        with self._list.saving() as begin:
+            self.note(name, text)
+            yield begin
 
     def take_over(self, stored: Callable[[], set[str]]) -> None:
         """At the start, in a linked folder: files of an earlier version are ours if they were made from documents stored here."""
@@ -258,7 +307,7 @@ class OwnFiles:
         if is_away(self._folder):
             self._list.mark()
             return
-        noted, gone, stays, first = self._list.names(), set(), [], None
+        noted, stays, first = self._list.names(), [], None
         for path in self._folder.iterdir() if self._folder.is_dir() else ():
             try:
                 if not self._is_ours(path, noted):
@@ -266,11 +315,9 @@ class OwnFiles:
                         stays.append(path.name)
                     continue
                 path.unlink(missing_ok=True)
-                gone.add(path.name)
             except OSError as error:
                 first = first or error
-        # Also names whose file was never written, or is already gone.
-        self._list.drop(gone | {name for name in noted if not os.path.lexists(self._folder / name)})
+        self._list.drop_gone()
         say_what_stays(self._folder, stays)
         if first is not None:
             raise first

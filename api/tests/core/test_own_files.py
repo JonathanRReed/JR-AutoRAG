@@ -7,6 +7,7 @@ import errno
 import json
 import logging
 import os
+import shutil
 import threading
 import time
 import uuid
@@ -19,13 +20,14 @@ import pytest
 from fastapi.testclient import TestClient
 from filelock import FileLock, Timeout
 
+from app.core import artifact_builder
 from app.core.artifact_builder import ArtifactBuilder
 from app.core.chunking import Chunk
 from app.core.decision_logger import RAGDecisionLogger, get_decision_logger
 from app.core.gatherer import EvidenceChunk
 from app.core.hybrid_retrieval import HybridRetrievalEngine
 from app.core.langextract_enricher import LangExtractEnricher
-from app.core.own_files import LIST, OwnList
+from app.core.own_files import LIST, OwnList, finish_deletions
 from app.core.persistence import IndexMetadata, IndexPersistence
 from app.main import app
 from app.services import ServiceContainer, get_container
@@ -585,3 +587,43 @@ def test_a_linked_folder_that_cannot_be_listed_does_not_stop_the_start(tmp_path)
             assert container.document_store.list() == []
     finally:
         (shared / "extractions").chmod(0o700)
+
+
+@pytest.mark.parametrize("folder", ["artifacts", "extractions", "indexes", "rag_training_logs"])
+def test_what_a_killed_save_left_in_a_linked_folder_goes_at_the_next_start(tmp_path, monkeypatch, folder) -> None:
+    shared, power_cut = tmp_path / "shared", tmp_path / "power cut"
+    shared.mkdir()
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / folder).symlink_to(shared, target_is_directory=True)
+    (shared / ".someone.json.abcdefgh.tmp").write_text("")
+    replace = os.replace
+
+    def replacing(source, target) -> None:
+        if Path(target).parent.name == folder and not power_cut.exists():
+            shutil.copytree(shared, power_cut)
+            shutil.copy(tmp_path / "a" / LIST, tmp_path / "list")
+        replace(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", replacing)
+        if folder == "extractions":
+            LangExtractEnricher(data_dir=tmp_path / "a").persist_artifact(GONE, FACTS)
+        elif folder == "indexes":
+            saved = IndexMetadata(corpus_version="1", config_hash="c", chunk_count=1, created_at=1.0)
+            IndexPersistence(tmp_path / "a" / folder).save_graph("default", GRAPH, saved)
+        elif folder == "artifacts":
+            builder = ArtifactBuilder(str(tmp_path / "a" / folder))
+            with builder._own.saving("graph_3.json", json.dumps(GRAPH)) as begin:
+                artifact_builder._atomic_write_text(builder._persist_path / "graph_3.json", json.dumps(GRAPH), begin)
+        else:
+            logs = RAGDecisionLogger(tmp_path / "a" / folder)
+            logs.log_gate_decision("question", "retrieve", 1.0, "question")
+            logs.flush()
+    assert not [name for name in _listed(tmp_path / "a") if name.endswith(".tmp")]
+    shutil.rmtree(shared)
+    power_cut.rename(shared)
+    shutil.copy(tmp_path / "list", tmp_path / "a" / LIST)
+    assert len(list(shared.glob(".*.tmp"))) == 2
+    finish_deletions(tmp_path / "a")
+    assert [path.name for path in shared.glob(".*.tmp")] == [".someone.json.abcdefgh.tmp"]
+    assert not [name for name in _listed(tmp_path / "a") if name.endswith(".tmp")]

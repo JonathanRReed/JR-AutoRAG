@@ -61,12 +61,14 @@ class _Superseded(Exception):
     """A reset happened after this build took its input; its result is discarded."""
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    """Atomically write UTF-8 text via a temp file in the same directory."""
+def _atomic_write_text(path: Path, text: str, begin: Callable[[str], None] | None = None) -> None:
+    """Atomically write UTF-8 text via a temp file in the same directory. ``begin`` gets its name while it's empty."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            if begin is not None:
+                begin(os.path.basename(tmp_path))
             handle.write(text)
         os.replace(tmp_path, path)
     except BaseException:
@@ -401,8 +403,8 @@ class ArtifactBuilder:
             with self._lock:
                 if not should_continue():
                     raise _Superseded
-                self._own.note(graph_path.name, graph_data)
-                _atomic_write_text(graph_path, graph_data)
+                with self._own.saving(graph_path.name, graph_data) as begin:
+                    _atomic_write_text(graph_path, graph_data, begin)
                 self._graph = graph
                 self._progress.graph_rag.status = ArtifactStatus.READY
                 self._progress.graph_rag.completed_at = time.time()
@@ -493,8 +495,8 @@ class ArtifactBuilder:
                 if not self._is_current(generation):
                     raise _Superseded
                 tree_text = json.dumps(tree_data, indent=2)
-                self._own.note(hierarchy_path.name, tree_text)
-                _atomic_write_text(hierarchy_path, tree_text)
+                with self._own.saving(hierarchy_path.name, tree_text) as begin:
+                    _atomic_write_text(hierarchy_path, tree_text, begin)
                 self._trees = trees
                 self._progress.raptor.status = ArtifactStatus.READY
                 self._progress.raptor.completed_at = time.time()

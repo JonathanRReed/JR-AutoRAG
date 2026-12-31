@@ -350,7 +350,8 @@ class RAGDecisionLogger:
             if not before or self._own.holds(filepath):
                 self._own.note(filepath.name, (before + text).replace("\n", os.linesep).encode())
             if is_linked(self.log_dir):  # Whole or not at all, because half a log would be in no list.
-                _atomic_write_text(filepath, before + text)
+                with self._own.saving() as begin:
+                    _atomic_write_text(filepath, before + text, begin)
                 return
             with open(filepath, "a", encoding="utf-8") as f:
                 f.write(text)
@@ -403,6 +404,7 @@ class RAGDecisionLogger:
                 return 0
             removed, stays = 0, []
             first: OSError | None = None
+            self._own.remove_half_written()
             for path in self.log_dir.glob("*.jsonl"):
                 if _flushed_at(path) is None:
                     continue
@@ -416,7 +418,7 @@ class RAGDecisionLogger:
                     pass
                 except OSError as exc:
                     first = first or exc
-            self._own.drop(name for name in self._own.names() if not (self.log_dir / name).exists())
+            self._own.drop_gone()
             say_what_stays(self.log_dir, stays)
             if first is not None:
                 raise first

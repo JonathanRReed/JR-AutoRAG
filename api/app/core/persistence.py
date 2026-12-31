@@ -49,12 +49,14 @@ from .persistence_validation import (
 logger = logging.getLogger(__name__)
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    """Atomically write UTF-8 text via a temp file in the same directory."""
+def _atomic_write_text(path: Path, text: str, begin: Callable[[str], None] | None = None) -> None:
+    """Atomically write UTF-8 text via a temp file in the same directory. ``begin`` gets its name while it's empty."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            if begin is not None:
+                begin(os.path.basename(tmp_path))
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
@@ -104,12 +106,17 @@ def read_saved_json(path: Path, check: Callable[[Any], dict[str, Any]]) -> dict[
         return None
 
 
-def _atomic_save_npy(path: Path, array: np.ndarray, whole: Callable[[Path], None] | None = None) -> None:
-    """Atomically save a NumPy .npy array via a temp file in the same directory. ``whole`` gets that file before it takes its place."""
+def _atomic_save_npy(path: Path, array: np.ndarray, begin: Callable[[str], None] | None = None, whole: Callable[[Path], None] | None = None) -> None:
+    """Atomically save a NumPy .npy array via a temp file in the same directory.
+
+    ``begin`` gets the name of that file while it's empty, and ``whole`` the file before it takes its place.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as handle:
+            if begin is not None:
+                begin(os.path.basename(tmp_path))
             np.save(handle, array, allow_pickle=False)
             handle.flush()
             os.fsync(handle.fileno())
@@ -1079,12 +1086,12 @@ class IndexPersistence:
         if not is_linked(self._base_path):
             _atomic_save_npy(path, content) if array else _atomic_write_text(path, content)
             return
-        with self._own.alone():  # Of two saves at once, the last note and the last file must be of the same one.
+        with self._own.saving() as begin:  # Of two saves at once, the last note and the last file must be of the same one.
             if array:
-                _atomic_save_npy(path, content, lambda copy: self._own.note(path.name, copy))
+                _atomic_save_npy(path, content, begin, lambda copy: self._own.note(path.name, copy))
             else:
                 self._own.note(path.name, content.replace("\n", os.linesep).encode())
-                _atomic_write_text(path, content)
+                _atomic_write_text(path, content, begin)
             self._own.written(path.name)
 
     def take_over(self, index_name: str, corpus_version: str) -> None:
@@ -1303,11 +1310,11 @@ class IndexPersistence:
                 stays.append(metadata)
         # A save that was killed leaves its half-written file.
         for path in self._base_path.glob(f".{index_name}_*.tmp"):
-            if linked or not half_written_index_file(index_name).fullmatch(path.name):
+            if not half_written_index_file(index_name).fullmatch(path.name) or not ours(path):
                 stays.append(path)
             else:
                 delete([path])
-        self._own.drop(path.name for metadata, files in parts.items() for path in (metadata, *files) if not os.path.lexists(path))
+        self._own.drop_gone()
         say_what_stays(self._base_path, (path.name for path in stays))
         if first is not None:
             raise first

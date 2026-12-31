@@ -347,8 +347,8 @@ class LangExtractEnricher:
     def persist_artifact(self, doc_id: str, payload: dict[str, Any]) -> Path:
         path = self.artifact_path(doc_id)
         text = json.dumps(payload, indent=2, sort_keys=True)
-        self._own.note(path.name, text)
-        _atomic_write_text(path, text)
+        with self._own.saving(path.name, text) as begin:
+            _atomic_write_text(path, text, begin)
         return path
 
     def delete_artifact(self, doc_id: str) -> None:
