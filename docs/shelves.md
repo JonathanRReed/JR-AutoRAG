@@ -180,7 +180,7 @@ jr-autorag shelf held contracts                # the list
 jr-autorag shelf held contracts 1a2b3c4d5e6f   # one file from it
 ```
 
-The second command reads the file again and shows its name, each sentence that holds it back and the text around it. That includes the title inside the file and the names of its sheets and attachments. It waits for Enter whenever the screen is full. Lines from the file begin with `|` or `>`, and `>` marks what was found. Signs that could steer your terminal are written out, such as `<U+001B>`. Personal data is masked if the shelf masks it, and what is masked there is masked in every answer.
+The second command reads the file again and shows its name, each sentence that holds it back and the text around it. That includes the title inside the file and the names of its sheets and attachments. It waits for Enter whenever the screen is full. Lines from the file begin with `|` or `>`, and `>` marks what was found. Signs that could steer your terminal are written out, such as `<U+001B>`. Personal data is masked if the shelf masks it, and what is masked there is masked in every answer. Only a later version with other rules for personal data can change that.
 
 Then it asks whether you release this one file, and you type the number it shows. There's no way to release several files at once. Screening can miss things, so if you don't know the file, open it and read it first.
 

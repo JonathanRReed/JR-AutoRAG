@@ -350,6 +350,21 @@ def test_a_release_without_its_line_in_the_log_does_not_happen(held, monkeypatch
     assert not only(held).read_current().get("released")
 
 
+@pytest.mark.parametrize("error", [OSError(errno.ENOSPC, "No space left on device"), ValueError("An IO error occurred")])
+def test_taking_back_ends_well_when_the_file_can_not_be_read_again(held, monkeypatch, error):
+    let_go(held, "a.txt")
+
+    def full(*_):
+        raise error
+
+    said = []
+    monkeypatch.setattr(at_terminal, "Terminal", lambda: SimpleNamespace(say=lambda *lines: said.extend(lines), show=lambda _: None, close=lambda: None))
+    monkeypatch.setattr(at_terminal, "put", full)
+    assert at_terminal.run("hold-file", {"shelf": "shelf 1", "file": "a.txt"}, held._folder.parent) == FOUND
+    assert "This file is in no answer any more:" in said and "after the next shelf update" in said[-1]
+    assert held.ask("find", words="harbour office")["total"] == 0
+
+
 def test_taking_back_works_without_the_log_and_says_that_a_line_is_missing(held):
     let_go(held, "a.txt")
     log = release.log_of(only(held))
@@ -762,6 +777,18 @@ def test_the_second_look_also_reads_the_text_with_its_masks(monkeypatch):
     assert findings.something_left(parts, [], False, True) and not findings.something_left(parts, [], False, False)
 
 
+def test_the_second_look_masks_the_whole_file_as_its_answers_do(monkeypatch):
+    """What is masked can depend on a sentence that a person was shown, so that one isn't taken out before."""
+    from app.core import pii_detector
+
+    rest = "b" * len(SECOND)
+    parts = findings.Parts("a.txt", f"{ORDER}\n\nBoats leave.\n\n{rest}", [])
+    shown = [[len("a.txt\n"), len(f"a.txt\n{ORDER}")]]
+    assert not findings.something_left(parts, shown, False, True)
+    monkeypatch.setattr(pii_detector, "mask_texts", lambda text, *names: [text.replace(rest, SECOND) if ORDER in text else text, *names])
+    assert findings.something_left(parts, shown, False, True) and not findings.something_left(parts, shown, False, False)
+
+
 def test_what_can_not_be_shown_can_not_be_released(held, monkeypatch):
     looked = release.look_at(only(held), "a.txt", lambda _: None)._replace(complete=False)
     with pytest.raises(ShelfError):
@@ -804,6 +831,11 @@ def in_its_text_and_name(folder, values):
     return name
 
 
+def told(said):
+    """An answer as text, without its ids, hashes and citations. Those are random and can hold any three digits."""
+    return re.sub(r"\b[0-9a-f]{12,64}\b|\b[0-9a-z]{20}(-[0-9a-z]+){2}\b", "", json.dumps(said, ensure_ascii=False))
+
+
 @pytest.mark.parametrize("make", [in_a_mail, in_sheets, in_its_text_and_name])
 def test_what_is_masked_for_the_person_is_masked_in_every_answer(shelf, make):  # noqa: F811
     values = ["anna.miller@jailbreak.com", "berta.miller@pier.wget", "+1 (555) 123-4567", "555-987-6543"]
@@ -821,7 +853,7 @@ def test_what_is_masked_for_the_person_is_masked_in_every_answer(shelf, make):  
             *(shelf.ask("verify", citation=cited, quote=f"Write to {hidden} now.") for hidden in ("\u2588" * 25, "anyone")),
             shelf.ask("cite", citation=cited)]
     assert text["exit_code"] == FOUND and "\u2588" in text["text"]
-    assert not [(part, each) for part in parts for each in said if part in json.dumps(each, ensure_ascii=False)]
+    assert not [(part, each) for part in parts for each in said if part in told(each)]
     for words in ("miller", "anna", "berta", "jailbreak", "4567", "987"):
         assert shelf.ask("find", words=words)["total"] == 0, words
     assert name and shelf.ask("find", words="End")["results"][0]["released_by_person"]

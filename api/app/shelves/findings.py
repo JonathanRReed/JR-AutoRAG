@@ -211,15 +211,20 @@ def something_left(parts: Parts, places: list[list[int]], markdown: bool, redact
             last = high
         return "".join([*pieces, _on_lines(part[last:], after=last > 0, before=False)])
 
-    name, text, *beside = map(without_places, (parts.name, parts.text, *parts.beside), starts)
-    rest = Parts(name, text, beside)
-    if check_all(rest, markdown):
+    def rest_of(name: str, text: str, beside: list[str]) -> Parts:
+        name, text, *beside = map(without_places, (name, text, *beside), starts)
+        return Parts(name, text, beside)
+
+    if check_all(rest_of(*parts), markdown):
         return True
     if not redact:
         return False
-    text, name, *beside = mask_texts(rest.text, rest.name, *rest.beside)  # In the order in which a released file gets its masks.
-    text, name, *beside = mask_texts(without_phrases(text, name, markdown)[0], name, *beside)
-    return check_all(Parts(name, text, beside), markdown)
+    # In the order in which a released file gets its masks. All of it is masked first, because a value is masked in every place when it's found
+    # in one, and that one can be in a sentence that was shown. Each mask is as long as what it hides, so the places are the same.
+    text, name, *beside = mask_texts(parts.text, parts.name, *parts.beside)
+    rest = rest_of(name, text, beside)
+    text, name, *beside = mask_texts(without_phrases(rest.text, rest.name, markdown)[0], rest.name, *rest.beside)
+    return check_all(rest, markdown) or check_all(Parts(name, text, beside), markdown)
 
 
 def _on_lines(text: str, *, after: bool, before: bool) -> str:
