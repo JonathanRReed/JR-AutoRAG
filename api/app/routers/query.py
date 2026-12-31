@@ -495,6 +495,7 @@ async def ask(
     result = await container.orchestrator.answer(
         payload.question,
         allow_keyword_fallback=True,
+        principal=getattr(request.state, "user_id", None),
         document_ids=document_ids,
         history=_history(payload),
         conversation_id=memory_conversation_id,
@@ -547,6 +548,7 @@ async def ask_stream(
             result = await container.orchestrator.answer(
                 payload.question,
                 allow_keyword_fallback=True,
+                principal=getattr(request.state, "user_id", None),
                 document_ids=document_ids,
                 on_step=on_step,
                 on_token=on_token,

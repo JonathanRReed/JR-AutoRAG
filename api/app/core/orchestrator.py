@@ -1786,6 +1786,7 @@ class Orchestrator:
         cache_scope: str | None = None,
         *,
         allow_keyword_fallback: bool = False,
+        principal: str | None = None,
     ) -> dict:
         """Answer a query, applying the PII redaction policy to every return path.
 
@@ -1817,6 +1818,9 @@ class Orchestrator:
         proof_settings = f"{screening_revision}|{screening_policy}|{DETECTOR_VERSION}|{LEGACY_FILTER_VERSION}"
         if read_masked:
             proof_settings += f"|{self._retrieval.searched_as}"
+        if principal:
+            # An answer proven for one API key is not history for another.
+            proof_settings += f"|key:{principal}"
         answer_indexes = [
             index for index, turn in enumerate(history or [])
             if isinstance(turn, dict) and turn.get("role") == "assistant"
