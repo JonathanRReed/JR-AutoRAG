@@ -40,7 +40,12 @@ Open the console at `http://localhost:3000`; the API uses `http://localhost:8000
 
 Nothing downloads a search model until you ask. `bun run models:get` without a name fetches the ones your settings use; the download buttons in Settings do the same. Until a model is there, search uses keywords only, and `/readyz` says so. The API answers while models load.
 
-For better reading of tables and multi-column PDFs without installing Docling, you can add the optional Darkline 1.5.14 reader (a single local program, no network or account, tried on a public practice set):
+The optional Darkline 1.5.14 reader can keep the columns of a table in a typed PDF, without installing Docling. It is a single local program and needs no network or account. It has limits:
+
+- On 40 pages from 60 public PDFs, it kept the columns of 37 out of 81 tables, put numbers under a wrong heading in 5, and lost or damaged 26. The built-in reader keeps no columns, and it damaged 4.
+- We asked 36 questions about numbers in PDF tables, with Gemma 4 E4B. With Darkline 14 answers were right and 7 were wrong. Without it 18 were right and 10 were wrong. The rest gave no number or left out its unit.
+
+Try it on your own files, and check numbers against the page. To install it:
 
 ```bash
 bun run pdf:sync
