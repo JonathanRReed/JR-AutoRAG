@@ -92,13 +92,18 @@ def build(folder, **retrieval):
     return container
 
 
-def test_closed_containers_leave_no_loader_engine_or_model(slow, tmp_path):
+def test_closed_containers_leave_no_loader_engine_or_model(slow, tmp_path, monkeypatch):
     engines = []
     for number in range(5):
-        container = services.ServiceContainer(base_path=tmp_path / str(number))
+        # Keep looking up the same builder after the container releases its directory.
+        monkeypatch.setenv("JR_DATA_DIR", str(tmp_path / str(number)))
+        container = services.ServiceContainer()
+        builder = get_artifact_builder()
         engines.append(weakref.ref(container.retrieval_engine))
         container.close(seconds=10)  # Usually while its loader is at work or waiting.
         container.close()
+        assert get_artifact_builder() is builder
+        assert builder._source_screener.policy() == POLICY_WITHHOLD
     # The last container is still referenced here. Its engine must be gone all the same.
     gc.collect()
     assert slow.most <= 1
