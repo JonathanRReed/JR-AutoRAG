@@ -13,6 +13,7 @@ from ..schemas.config import AppConfig, ProviderConfig, is_local_provider_url
 from .langextract_profiles import resolve_profile
 from .own_files import OwnFiles
 from .paths import get_data_dir
+from .persistence import _atomic_write_text
 from .providers import DAMAGED_KEY, key_is_whole, resolve_provider_api_key
 
 
@@ -38,7 +39,7 @@ class LangExtractEnricher:
         self._artifact_dir = self._data_dir / "extractions"
         self._artifact_dir.mkdir(parents=True, exist_ok=True)
         # With sorted keys, every file that ``persist_artifact`` writes begins like this.
-        self._own = OwnFiles(self._artifact_dir, _NAMES, _documents, readable=re.compile(r"(?s).+\.json"), begins='{\n  "claims_count": ')
+        self._own = OwnFiles(self._artifact_dir, _NAMES, _documents, atomic=True, readable=re.compile(r"(?s).+\.json"), begins='{\n  "claims_count": ')
 
     def is_enabled(
         self,
@@ -347,7 +348,7 @@ class LangExtractEnricher:
         path = self.artifact_path(doc_id)
         text = json.dumps(payload, indent=2, sort_keys=True)
         self._own.note(path.name, text)
-        path.write_text(text, encoding="utf-8")
+        _atomic_write_text(path, text)
         return path
 
     def delete_artifact(self, doc_id: str) -> None:

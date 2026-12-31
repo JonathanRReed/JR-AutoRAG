@@ -341,7 +341,7 @@ class RAGDecisionLogger:
 
     def _write_logs(self, filename: str, logs: list) -> None:
         """Write logs to JSONL file."""
-        with self._lock:
+        with self._lock, self._own.alone():
             filepath = self._free_place(self.log_dir / filename)
             text = "".join(json.dumps(asdict(log)) + "\n" for log in logs).encode()
             before = filepath.read_bytes() if filepath.exists() else b""

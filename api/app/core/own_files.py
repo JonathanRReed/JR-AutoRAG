@@ -11,6 +11,7 @@ the next start with the disk deletes them.
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import logging
@@ -18,7 +19,8 @@ import os
 import re
 import stat
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +31,7 @@ FOLDERS = ("artifacts", "extractions", "indexes", "rag_training_logs")
 # What ``mkstemp`` puts between the name of a file and ".tmp" while an atomic save is not done.
 HALF_SAVED = r"\.[a-z0-9_]{8}\.tmp"
 _LINE = re.compile(r"([+-])([0-9a-f]{64}) ([^/]+)/(.+)")  # "-" marks a file that must go.
-_list_lock = threading.Lock()
+_list_lock = threading.RLock()
 
 
 def plain_file(path: Path) -> bool:
@@ -58,11 +60,27 @@ class OwnList:
     """What this installation wrote into ``folder``, which lies in the data folder."""
 
     def __init__(self, folder: Path) -> None:
+        from filelock import FileLock
+
         self._folder, self._path = folder, folder.parent / LIST
+        self._lock = FileLock(f"{self._path}.lock", timeout=10)
+
+    @contextmanager
+    def alone(self) -> Iterator[None]:
+        """No other thread, and no other process of this installation, changes the list meanwhile."""
+        with _list_lock:
+            try:
+                self._lock.acquire()
+            except (OSError, NotImplementedError) as error:  # Not every disk can lock. One process is still safe.
+                logger.warning("%s could not be locked: %s", self._path, type(error).__name__)
+            try:
+                yield
+            finally:
+                self._lock.release()
 
     def note(self, name: str, content: bytes) -> None:
         """Call this before the file is written. Without a note, the content decides later."""
-        with _list_lock:
+        with self.alone():
             try:
                 if self._path.is_symlink():
                     return
@@ -126,7 +144,7 @@ class OwnList:
     def _change(self, new: Callable[[str, re.Match[str]], str | None]) -> None:
         from .persistence import _atomic_write_text
 
-        with _list_lock:
+        with self.alone():
             lines = self._lines()
             left = [changed for line in dict.fromkeys(lines) if (changed := new(line, found) if (found := self._mine(line)) else line)]
             if left == lines:
@@ -236,7 +254,12 @@ class OwnFiles:
         path = self._folder / name
         if is_away(self._folder):
             self._list.mark({name})
-        elif os.path.lexists(path):
+            return
+        if self._half is not None:  # The name has the document's id, so what a killed save left of it is ours in any folder.
+            for half in self._folder.glob(f".{glob.escape(name)}.*.tmp"):
+                if re.fullmatch(re.escape(f".{name}") + HALF_SAVED, half.name) and plain_file(half):
+                    half.unlink(missing_ok=True)
+        if os.path.lexists(path):
             if self._is_ours(path, self._list.names()):
                 path.unlink(missing_ok=True)
                 self._list.drop({name})

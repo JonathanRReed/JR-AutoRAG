@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -15,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from filelock import FileLock, Timeout
 
 from app.core.artifact_builder import ArtifactBuilder
 from app.core.chunking import Chunk
@@ -22,7 +25,7 @@ from app.core.decision_logger import RAGDecisionLogger, get_decision_logger
 from app.core.gatherer import EvidenceChunk
 from app.core.hybrid_retrieval import HybridRetrievalEngine
 from app.core.langextract_enricher import LangExtractEnricher
-from app.core.own_files import LIST
+from app.core.own_files import LIST, OwnList
 from app.core.persistence import IndexMetadata, IndexPersistence
 from app.main import app
 from app.services import ServiceContainer, get_container
@@ -389,3 +392,61 @@ def test_a_strangers_big_file_is_not_read(tmp_path, monkeypatch, linked) -> None
     facts.delete_all_artifacts()
     assert not {"backup.bin", "graph_backup.json", "backup.json"} & set(read)
     assert all(len(list(folder.iterdir())) == 3 for folder in folders.values())
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_facts_file_that_was_not_written_whole_leaves_nothing(tmp_path, monkeypatch, linked) -> None:
+    folder = tmp_path / "data" / "extractions"
+    folder.parent.mkdir()
+    (tmp_path / "shared").mkdir()
+    folder.symlink_to(tmp_path / "shared", target_is_directory=True) if linked else folder.mkdir()
+    facts = LangExtractEnricher(data_dir=tmp_path / "data")
+
+    class Full:
+        def __init__(self, file) -> None:
+            self.file = file
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_) -> None:
+            self.file.close()
+
+        def write(self, text) -> None:
+            self.file.write(text[:20])
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as patch:
+        fdopen = os.fdopen
+        patch.setattr(os, "fdopen", lambda fd, mode="r", *args, **kwargs: fdopen(fd, mode) if mode == "ab" else Full(fdopen(fd, mode)))
+        with pytest.raises(OSError):
+            facts.persist_artifact(GONE, FACTS)
+    assert list(folder.iterdir()) == []
+    (folder / f".{GONE}.json.abcdefgh.tmp").write_text("half")
+    (folder / f".{GONE}.json.notes.tmp").write_text("")
+    facts.delete_artifact(GONE)
+    assert [path.name for path in folder.iterdir()] == [f".{GONE}.json.notes.tmp"]
+
+
+def test_another_process_waits_while_the_list_changes(tmp_path, monkeypatch) -> None:
+    own, other = OwnList(tmp_path / "artifacts"), FileLock(tmp_path / f"{LIST}.lock")
+    waited, read = [], OwnList._lines
+
+    def lines(self):
+        with pytest.raises(Timeout):
+            other.acquire(timeout=0)
+        waited.append(True)
+        return read(self)
+
+    own.note("graph_3.json", b"3")
+    with monkeypatch.context() as patch:
+        patch.setattr(OwnList, "_lines", lines)
+        own.drop(["graph_2.json"])
+    assert waited == [True]
+    with other:
+        noting = threading.Thread(target=own.note, args=("graph_4.json", b"4"))
+        noting.start()
+        noting.join(0.2)
+        assert own.names() == {"graph_3.json"}
+    noting.join()
+    assert own.names() == {"graph_3.json", "graph_4.json"}
