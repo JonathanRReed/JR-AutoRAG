@@ -32,6 +32,7 @@ from app.core.leftovers import Leftovers
 from app.core.own_files import OwnList
 from app.core.passages import searched_text
 from app.core.persistence import DiskEmbeddingCache, DiskQueryCache, IndexMetadata, IndexPersistence, get_disk_embedding_cache, get_disk_query_cache
+from app.core.providers import ProviderFactory
 from app.main import app
 from app.services import ServiceContainer, get_container
 
@@ -203,6 +204,32 @@ def test_the_setting_does_not_wait_for_work_on_the_old_index(tmp_path, monkeypat
     finally:
         gate.let()
         model.may_read.set()
+        container.close()
+
+
+def test_the_setting_waits_for_one_question_of_the_graph_at_most(tmp_path, monkeypatch) -> None:
+    asked = []
+
+    class Slow:
+        async def chat(self, messages: Any, **_: Any) -> str:
+            asked.append(messages)
+            await asyncio.sleep(0.4)
+            return "{}"
+
+    monkeypatch.setattr(ProviderFactory, "get_default_provider", lambda _: Slow())
+    monkeypatch.setattr(hybrid_retrieval, "WAIT_FOR_STOP", 2.0)
+    _old_folder(tmp_path)
+    config = json.loads((tmp_path / "data" / "config.json").read_text())
+    config["retrieval"]["graph"] = True
+    (tmp_path / "data" / "config.json").write_text(json.dumps(config))
+    container = _start(tmp_path)
+    try:
+        _until(lambda: asked)
+        config = container.config_store.read()
+        config.data_policy.show_original_pages = True
+        assert _client(container).put("/config", headers=OWNER, json=json.loads(config.model_dump_json())).status_code == 200
+        assert not container.retrieval_engine.masks and len(_library(ONE)) > 8
+    finally:
         container.close()
 
 

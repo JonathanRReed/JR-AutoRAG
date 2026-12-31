@@ -2514,8 +2514,10 @@ class HybridRetrievalEngine:
             self._rebuild_trees_parallel(on_progress=on_progress, docs=docs)
 
         def graph_is_wanted() -> bool:
-            """False when a changed document waits for this build. The graph is made again or dropped then."""
+            """False when a changed document or setting waits for this build. The graph is made again or dropped then."""
             nonlocal text_change
+            if self._stops_now:
+                return False
             change = self._last_text_change()[0]
             if change != text_change:
                 if self._source_hashes(self._docs.list()) != self._indexed_source_hashes:
