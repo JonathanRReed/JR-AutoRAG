@@ -274,6 +274,16 @@ def test_every_requested_name_after_a_code_is_found():
     assert lookup("Ferries at North Bay and River?", text) == ["Id | City | Ferries", "01 | North Bay | 78", "02 | River | 9"]
 
 
+@pytest.mark.parametrize("a, b", [("2024 | 2024", "2025 | 2025"), ("Year 2024", "Year 2025")])
+def test_every_requested_section_is_found(a, b):
+    text = f"Month | Homes\n{a}\nMay | 10\nJune | 11\nJuly | 12\n{b}\nMay | 20\nJune | 21"
+    head = "Month | Homes"
+    assert set(lookup("Homes in May 2024 and 2025?", text)) == {head, "May | 10", "May | 20"}
+    assert lookup("Homes in May 2025?", text) == [head, "May | 20"]
+    for table in (text, text.replace("July | 12\n", "")):
+        assert set(lookup("Homes in May and June of 2024 and 2025?", table)) == {head, "May | 10", "May | 20", "June | 11", "June | 21"}
+
+
 def test_the_same_row_of_two_tables_goes_in_unless_the_title_decides():
     text = "\n\n".join(f"{name}\nMonth | Homes | Shops\nYear 2024\nMay | {n} | 8\nJune | 5 | 9\nYear 2025\nMay | {n + 1} | 7\nJune | 4 | 3"
                          for n, name in ((10, "Sales of power to customers (GWh)"), (20, "Revenue from sales of power to customers ($m)")))

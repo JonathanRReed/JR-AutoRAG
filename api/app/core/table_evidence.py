@@ -53,7 +53,15 @@ def _best(matches: list[_Match], counts: Counter, total: int, terms: set[str]) -
     matches.sort(key=score, reverse=True)
     first = matches[0]
     best = score(first)
-    if len(matches) > 3 and score(matches[3])[0] == best[0]:
+
+    def in_section(m: _Match) -> bool:
+        """The question can name several sections, as in "May 2024 and 2025". A number is enough for "Year 2025"."""
+        group = _terms(m.row.section)
+        group = {t for t in group if _NUMERIC.fullmatch(t)} or group
+        return bool(group) and group <= terms
+
+    tied = [m for m in matches[:5] if score(m)[0] == best[0]]
+    if len(tied) == 5 or len(tied) == 4 and not all(in_section(m) and m.row.heading is first.row.heading for m in tied):
         return []
     # A common numeric key needs something that identifies its table or section.
     if not first.section and first.row.cells[0].isdecimal():
@@ -68,11 +76,14 @@ def _best(matches: list[_Match], counts: Counter, total: int, terms: set[str]) -
         # Both rows must take their name from the first column, or both from a later one.
         same = bool(m.name & terms) == bool(first.name & terms)
         asked = [n for n in m.names if same and n <= terms and n - covered]
-        if score(m) != best and not (asked and m.section == first.section):
+        other = in_section(m)
+        again = [c.row.section for c in chosen if (c.name, c.attributes) == (m.name, m.attributes)]
+        if score(m) != best and not (asked and (other or m.section == first.section)
+                                     or other and again and m.row.section not in again):
             continue
         chosen.append(m)
         covered.update(m.name, *asked)
-        if len(chosen) == 3:
+        if len(chosen) == 4:
             break
     # Sales and revenue tables can hold the same row and column. Unless the question names a word in the
     # title of the first one only, the model has to see them all to choose.
