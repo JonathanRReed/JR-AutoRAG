@@ -11,6 +11,7 @@ the next start with the disk deletes them.
 
 from __future__ import annotations
 
+import errno
 import glob
 import hashlib
 import json
@@ -86,15 +87,20 @@ class OwnList:
                 self._lock.release()
 
     def note(self, name: str, content: bytes | Path) -> None:
-        """Call this before the file is written, with its content or a whole copy of it. Without a note, the content decides later."""
+        """Call this before the file is written, with its content or a whole copy of it.
+
+        Without a note, the content decides later. In a linked folder nothing else tells whose the file is, so there a failure is raised.
+        """
         with self.alone():
             try:
                 if self._path.is_symlink():
-                    return
+                    raise OSError(errno.ELOOP, "The list of the app's own files is a link", str(self._path))
                 # The line break in front ends a line that was cut off.
                 with os.fdopen(os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600), "ab") as lines:
                     lines.write(f"\n{self._line(name, content)}\n".encode())
             except OSError as error:
+                if is_linked(self._folder):
+                    raise
                 logger.warning("%s could not be written: %s", self._path, type(error).__name__)
 
     def names(self, marks: str = "+-") -> set[str]:
@@ -151,10 +157,15 @@ class OwnList:
     def _change(self, new: Callable[[str, re.Match[str]], str | None]) -> None:
         from .persistence import _atomic_write_text
 
-        with self.alone():
+        def changed() -> list[str] | None:
             lines = self._lines()
-            left = [changed for line in dict.fromkeys(lines) if (changed := new(line, found) if (found := self._mine(line)) else line)]
-            if left == lines:
+            left = [kept for line in dict.fromkeys(lines) if (kept := new(line, found) if (found := self._mine(line)) else line)]
+            return left if left != lines else None
+
+        if changed() is None:  # Mostly so. Then no lock file is made.
+            return
+        with self.alone():
+            if (left := changed()) is None:
                 return
             try:
                 _atomic_write_text(self._path, "".join(f"{line}\n" for line in left))
@@ -199,7 +210,7 @@ class OwnFiles:
         self._folder, self._names, self._documents = folder, names, documents
         self._readable, self._begins = readable or names, begins.replace("\n", os.linesep).encode()
         self._list = OwnList(folder)
-        self._half = re.compile(rf"\.(?:{names.pattern}){HALF_SAVED}") if atomic else None
+        self._half = re.compile(rf"\.(.+){HALF_SAVED}", re.DOTALL) if atomic else None
 
     def note(self, name: str, text: str) -> None:
         self._list.note(name, text.replace("\n", os.linesep).encode())
@@ -209,11 +220,14 @@ class OwnFiles:
         if not is_linked(self._folder):
             return
         noted, ids = self._list.names(), None
-        for path in self._folder.iterdir():
-            if path.name not in noted and (made_from := self._made_from(path)):
-                ids = stored() if ids is None else ids
-                if made_from <= ids:
-                    self._list.note(path.name, path.read_bytes())
+        try:
+            for path in self._folder.iterdir():
+                if path.name not in noted and (made_from := self._made_from(path)):
+                    ids = stored() if ids is None else ids
+                    if made_from <= ids:
+                        self._list.note(path.name, path.read_bytes())
+        except OSError as error:  # The next start tries again. The app works without these files.
+            logger.warning("%s could not be looked through: %s", self._folder, type(error).__name__)
 
     def _made_from(self, path: Path) -> set[str] | None:
         if not self._readable.fullmatch(path.name) or not plain_file(path):
@@ -226,12 +240,16 @@ class OwnFiles:
         except Exception:  # It can hold anything.
             return None
 
+    def _is_half(self, name: str, noted: set[str]) -> bool:
+        half = self._half.fullmatch(name) if self._half is not None else None
+        return half is not None and (self._names.fullmatch(half[1]) is not None or half[1] in noted and self._readable.fullmatch(half[1]) is not None)
+
     def _is_ours(self, path: Path, noted: set[str]) -> bool:
         if is_linked(self._folder):
             return path.name in noted and self._list.holds(path, strict=True)
         if not plain_file(path):
             return False
-        if self._half is not None and self._half.fullmatch(path.name):
+        if self._is_half(path.name, noted):
             return True
         return bool(self._names.fullmatch(path.name)) and path.name in noted or self._made_from(path) is not None
 
@@ -244,7 +262,7 @@ class OwnFiles:
         for path in self._folder.iterdir() if self._folder.is_dir() else ():
             try:
                 if not self._is_ours(path, noted):
-                    if path.match(similar) or self._half is not None and self._half.fullmatch(path.name):
+                    if path.match(similar) or self._is_half(path.name, noted):
                         stays.append(path.name)
                     continue
                 path.unlink(missing_ok=True)

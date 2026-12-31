@@ -439,16 +439,22 @@ def test_another_process_waits_while_the_list_changes(tmp_path, monkeypatch) -> 
     waited, read = [], OwnList._lines
 
     def lines(self):
-        with pytest.raises(Timeout):
+        try:
             other.acquire(timeout=0)
-        waited.append(True)
+            other.release()
+            waited.append(False)
+        except Timeout:
+            waited.append(True)
         return read(self)
 
+    own.drop(["graph_1.json"])
+    assert list(tmp_path.iterdir()) == []
+    own.note("graph_2.json", b"2")
     own.note("graph_3.json", b"3")
     with monkeypatch.context() as patch:
         patch.setattr(OwnList, "_lines", lines)
         own.drop(["graph_2.json"])
-    assert waited == [True]
+    assert waited[-1] and own.names() == {"graph_3.json"}
     with other:
         noting = threading.Thread(target=own.note, args=("graph_4.json", b"4"))
         noting.start()
@@ -515,3 +521,67 @@ def test_a_part_that_another_installation_has_saved_since_stays(tmp_path) -> Non
     (tmp_path / "shared" / "default_graph.json").write_text("another installation's, whose metadata isn't written yet")
     index.delete_index("default")
     assert [path.name for path in (tmp_path / "shared").iterdir()] == ["default_graph.json"]
+
+
+@pytest.mark.parametrize("folder", ["artifacts", "extractions", "indexes", "rag_training_logs"])
+def test_without_an_entry_in_the_list_nothing_is_written_into_a_linked_folder(tmp_path, folder) -> None:
+    (tmp_path / "shared").mkdir()
+    (tmp_path / folder).symlink_to(tmp_path / "shared", target_is_directory=True)
+    (tmp_path / LIST).mkdir()
+    saved = IndexMetadata(corpus_version="1", config_hash="c", chunk_count=1, created_at=1.0)
+
+    def write() -> None:
+        if folder == "extractions":
+            LangExtractEnricher(data_dir=tmp_path).persist_artifact(GONE, FACTS)
+        elif folder == "indexes":
+            IndexPersistence(tmp_path / folder).save_graph("default", GRAPH, saved)
+        elif folder == "artifacts":
+            ArtifactBuilder(str(tmp_path / folder))._own.note("graph_3.json", "{}")
+        else:
+            logs = RAGDecisionLogger(tmp_path / folder)
+            logs.log_gate_decision("question", "retrieve", 1.0, "question")
+            logs.flush()
+
+    with pytest.raises(OSError):
+        write()
+    assert [path.read_text() for path in (tmp_path / "shared").iterdir()] == ([""] if folder == "rag_training_logs" else [])
+
+
+def test_what_a_killed_save_left_of_an_imported_document_goes_with_all(tmp_path) -> None:
+    facts = LangExtractEnricher(data_dir=tmp_path)
+    facts.persist_artifact("imported 7", {**FACTS, "document_id": "imported 7"})
+    for name in (".imported 7.json.abcdefgh.tmp", ".imported 8.json.abcdefgh.tmp"):
+        (tmp_path / "extractions" / name).write_text("half")
+    facts.delete_all_artifacts()
+    assert [path.name for path in (tmp_path / "extractions").iterdir()] == [".imported 8.json.abcdefgh.tmp"]
+
+
+def test_an_index_save_is_not_mixed_with_that_of_another_process(tmp_path, monkeypatch) -> None:
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "indexes").symlink_to(tmp_path / "shared", target_is_directory=True)
+    index, other, held = IndexPersistence(tmp_path / "indexes"), FileLock(tmp_path / f"{LIST}.lock"), []
+    replace = os.replace
+
+    def replacing(source, target) -> None:
+        with pytest.raises(Timeout):
+            other.acquire(timeout=0)
+        held.append(Path(target).name)
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replacing)
+    saved = IndexMetadata(corpus_version="1", config_hash="c", chunk_count=1, created_at=1.0)
+    index.save_dense_index("default", np.zeros((1, 4), dtype=np.float32), [("a", Chunk("Alpha", 0, 0, 5))], saved)
+    assert {"default_embeddings.npy", "default_chunks.json", "default_metadata.json"} <= set(held)
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root can list everything")
+def test_a_linked_folder_that_cannot_be_listed_does_not_stop_the_start(tmp_path) -> None:
+    shared = tmp_path / "shared"
+    with _installation(tmp_path / "a", shared):
+        pass
+    (shared / "extractions").chmod(0o300)
+    try:
+        with _installation(tmp_path / "a", shared) as (container, _):
+            assert container.document_store.list() == []
+    finally:
+        (shared / "extractions").chmod(0o700)

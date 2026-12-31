@@ -1075,14 +1075,16 @@ class IndexPersistence:
 
     def _save(self, path: Path, content: str | np.ndarray) -> None:
         """In a linked folder, the list says whose each file is, also when the files after it are never written."""
-        linked = is_linked(self._base_path)
-        if isinstance(content, np.ndarray):
-            _atomic_save_npy(path, content, (lambda copy: self._own.note(path.name, copy)) if linked else None)
-        else:
-            if linked:
+        array = isinstance(content, np.ndarray)
+        if not is_linked(self._base_path):
+            _atomic_save_npy(path, content) if array else _atomic_write_text(path, content)
+            return
+        with self._own.alone():  # Of two saves at once, the last note and the last file must be of the same one.
+            if array:
+                _atomic_save_npy(path, content, lambda copy: self._own.note(path.name, copy))
+            else:
                 self._own.note(path.name, content.replace("\n", os.linesep).encode())
-            _atomic_write_text(path, content)
-        if linked:
+                _atomic_write_text(path, content)
             self._own.written(path.name)
 
     def take_over(self, index_name: str, corpus_version: str) -> None:
