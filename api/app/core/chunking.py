@@ -13,6 +13,8 @@ from enum import Enum
 from itertools import chain, islice
 from typing import TYPE_CHECKING
 
+from .model_inputs import check_view
+
 if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
 
@@ -177,6 +179,7 @@ class SemanticChunker:
         ):
             return []
 
+        check_view()
         try:
             embeddings = np.asarray(
                 self._embedder.encode(sentences, convert_to_numpy=True),

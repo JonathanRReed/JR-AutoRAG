@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Lock
 
 from ..model_store import EXTRA_COMMAND
+from .model_inputs import check_view
 
 _LOCK = Lock()
 _LABELS = {"entailment", "contradiction", "neutral"}
@@ -69,6 +70,7 @@ def predict(pairs: list[tuple[str, str]]) -> list[str]:
             batch = pairs[start:start + 4]
             inputs = tokenizer([p[0] for p in batch], [p[1] for p in batch],
                                truncation="only_first", max_length=512, padding=True, return_tensors="pt")
+            check_view()
             scores = model(**inputs).logits.softmax(dim=-1)
             for row in scores:
                 probability, label = row.max(dim=0)

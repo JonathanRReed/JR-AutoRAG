@@ -14,6 +14,7 @@ from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 
 from ..core.audit import AuditAction, AuditEntry, get_audit_log
+from ..core.document_view import mask_strings
 from ..core.documents import Document, content_sha256
 from ..core.hybrid_retrieval import EmbeddingModelPreset
 from ..core.masked import MaskedDocument
@@ -235,7 +236,7 @@ class Layer(Answers):
         bundle = None
         if documents:
             bundle = await self._container.gatherer.gather(
-                args["question"], pool,
+                mask_strings(args["question"]) if engine.masks else args["question"], pool,
                 None if len(documents) == len(self._container.document_store.list()) else [document.id for document in documents],
                 routing_params={
                     "use_dense": dense, "use_reranking": rerank, "use_colbert": False, "retrieval_mode": "float32",
@@ -260,7 +261,15 @@ class Layer(Answers):
         if gate.redacts and self._views.new_letters(everything) > _MANY_LETTERS:
             progress("Looking for personal data to mask. This happens once after a start...")
         documents = self._filtered(gate, everything, args)
-        return gate, everything, documents, {document.id: masked for document in documents if (masked := gate.masked(document))}
+        masked = {}
+        engine = self._container.retrieval_engine
+        for document in documents:
+            if view := gate.masked(document):
+                if engine.masks:
+                    searched = engine.as_searched(document)
+                    view = MaskedDocument(view.version, view.title, searched.text)
+                masked[document.id] = view
+        return gate, everything, documents, masked
 
     async def _until_loaded(self, dense: bool, rerank: bool, progress: Progress, *, find: bool = False) -> None:
         engine = self._container.retrieval_engine

@@ -57,6 +57,7 @@ from .added_lines import added_lines
 from .chunking import Chunk, ChunkingStrategy, get_chunker
 from .document_view import DocumentView, MaskedStore
 from .documents import Document, DocumentStore
+from .model_inputs import check_view, using_view
 from .markdown_text import uses_hash_headings
 from .hierarchy import DocumentTree
 from .masked import Shown
@@ -621,6 +622,7 @@ class HybridRetrievalEngine:
         With ``load_models=False`` nothing is loaded here. Call ``start_loading`` to load
         in the background; until it is done, search uses keywords.
         """
+        self.view_ended = threading.Event()
         self._stored = documents
         self._masked = MaskedStore(documents, document_view or DocumentView())
         self._config = config or HybridConfig()
@@ -897,6 +899,7 @@ class HybridRetrievalEngine:
                 if should_stop is not None and should_stop():
                     return False
                 batch = items[start : start + step]
+                check_view(self.view_ended)
                 raw = embedder.encode(
                     batch,
                     convert_to_numpy=True,
@@ -986,6 +989,7 @@ class HybridRetrievalEngine:
             known = cache.get_rows(part, namespace, dimensions) if cache is not None else {}
             missing = list(dict.fromkeys(text for text in part if text not in known))
             if missing:
+                check_view(self.view_ended)
                 made = to_int8(np.asarray(embedder.encode(missing), dtype=np.float32))
                 if made.shape != (len(missing), dimensions):
                     raise ValueError("Embedding rows do not match batch size")
@@ -1116,7 +1120,8 @@ class HybridRetrievalEngine:
     def _cut(self, doc: Document, chunker: Any, name_failures: bool) -> list[Chunk]:
         """The passages of a document. If ``on_built`` names one that can't be cut, it has none, and the others stay searchable."""
         try:
-            chunks = cut_passages(doc, chunker, self._config.chunk_size, self._fits) if doc.text.strip() else []
+            with using_view(self):
+                chunks = cut_passages(doc, chunker, self._config.chunk_size, self._fits) if doc.text.strip() else []
         except Exception as error:
             if not name_failures or self.on_built is None:
                 raise
@@ -1154,6 +1159,8 @@ class HybridRetrievalEngine:
         with self._index_write_lock:
             with self._mutating_index(), self._index_lock:
                 self._config = config
+                self.view_ended.set()
+                self.view_ended = threading.Event()
                 self._masking_changed_at = time.time()
                 self._reset_index_data()
                 self._meaning_due = False
@@ -1355,6 +1362,7 @@ class HybridRetrievalEngine:
         changed, size = False, 64
         while not (self._closed.is_set() or self._halted or self._loader_building):
             with self._index_write_lock, self._index_lock:
+                view_ended = self.view_ended
                 embedder, missing = self._embedder, self._missing()
                 if embedder is None or not missing:
                     break
@@ -1373,10 +1381,12 @@ class HybridRetrievalEngine:
             began = time.monotonic()
             made = self._encode_documents_cached(
                 [searched_text(chunk) for _, chunk in passages],
-                should_stop=lambda sources=sources: self._closed.is_set() or self._halted or self._indexed_sources_changed(sources),
+                should_stop=lambda sources=sources, view=view_ended: view.is_set() or self._closed.is_set() or self._halted or self._indexed_sources_changed(sources),
                 embedder=embedder,
             )
             took = time.monotonic() - began
+            if view_ended.is_set():
+                return changed
             if made is None:
                 continue
             if len(made) != len(passages):
@@ -2280,13 +2290,16 @@ class HybridRetrievalEngine:
         A search model behind an API is not asked: that would send text out, and cost money, only for an estimate.
         """
         with self._index_lock:
+            view = self.view_ended
             embedder, texts = self._embedder, [chunk.text for _, chunk in self._chunks]
         if embedder is None or isinstance(embedder, RemoteEmbeddingClient) or not texts:
             return None
         sample = texts[::max(1, len(texts) // 8)][:8]
         try:
+            check_view(view)
             embedder.encode(sample[:1])  # The first call after a start is slower.
             started = time.perf_counter()
+            check_view(view)
             embedder.encode(sample)
         except Exception:
             return None
@@ -2649,7 +2662,7 @@ class HybridRetrievalEngine:
 
     @property
     def _stops_now(self) -> bool:
-        return self._halted or self._closed.is_set() and threading.current_thread() is self._loader
+        return self.view_ended.is_set() or self._halted or self._closed.is_set() and threading.current_thread() is self._loader
 
     def _mask_all(self) -> bool:
         """Mask the documents before the index is made from them, which is half of the work. False when that was stopped."""
@@ -2708,8 +2721,8 @@ class HybridRetrievalEngine:
             # Wait for a loading model here, not while others wait for the write lock.
             self._init_models()
             vectors = not (self.loading() and self._words_first())  # The loader reads what has no vector yet.
-        docs = [self.as_searched(doc) for doc in docs]
         with self._index_write_lock:
+            docs = [self.as_searched(doc) for doc in docs]
             if self._loader_building and not self._indexed_source_hashes:
                 return  # The build that is about to start reads the store, with these documents.
             waiting = self._waiting(docs)
@@ -3473,6 +3486,7 @@ class HybridRetrievalEngine:
 
     def _encode_question(self, embedder: Any, query: str) -> np.ndarray | None:
         try:
+            check_view(self.view_ended)
             return encode_query(embedder, [query], convert_to_numpy=True)[0]
         except _IndexChangedDuringQuery:
             raise
@@ -3972,6 +3986,7 @@ class HybridRetrievalEngine:
             return candidates[:top_k]
 
         try:
+            check_view(self.view_ended)
             scores = self._reranker.predict(pairs)
 
             reranked = [
@@ -4135,6 +4150,7 @@ class HybridRetrievalEngine:
         )
         inputs = {k: v.to(self._colbert_device) for k, v in inputs.items()}
         with torch_mod.no_grad():
+            check_view(self.view_ended)
             outputs = self._colbert_model(**inputs)
         token_embeddings = outputs.last_hidden_state.squeeze(0)
         mask = inputs["attention_mask"].squeeze(0).bool()
@@ -4163,6 +4179,7 @@ class HybridRetrievalEngine:
         )
         inputs = {k: v.to(self._colbert_device) for k, v in inputs.items()}
         with torch_mod.no_grad():
+            check_view(self.view_ended)
             outputs = self._colbert_model(**inputs)
         hidden = outputs.last_hidden_state
         attention_mask = inputs["attention_mask"].bool()
@@ -4590,7 +4607,7 @@ class HybridRetrievalEngine:
             one_document = allowed_indices and allowed_ids and len(allowed_ids) == 1
             opening = min(allowed_indices) if light and one_document else None
             final_results = await loop.run_in_executor(
-                None, self._rerank, text, fused, rerank_k, generation, opening, shown
+                None, contextvars.copy_context().run, self._rerank, text, fused, rerank_k, generation, opening, shown
             )
         else:
             final_results = fused

@@ -12,11 +12,15 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import asdict, replace
+from pathlib import Path
 from typing import Any, NoReturn
 
 from ...schemas.config import AppConfig
+from ..document_view import masked_fields
 from ..documents import content_sha256
 from ..ingest import SEARCHABLE
+from ..model_inputs import CHANGED, using_view
+from ..own_files import plain_file
 from ..source_screening import SourceScreener
 from . import job as jobs
 from .job import ExamError, Job
@@ -87,14 +91,42 @@ def _positions(hits: Iterable[Passage]) -> list[list[Any]]:
     return [[h.document_id, h.start, h.end] for h in hits]
 
 
+def _exam_path(folder: Path, masked: bool) -> Path:
+    return folder / ("exam-masked.db" if masked else "exam.db")
+
+
 class Exam:
     def __init__(self, container: Any) -> None:
         self._container = container
-        self.store = ExamStore(container.data_dir / "exam.db")
+        self._masked = container.retrieval_engine.masks
+        self._path = _exam_path(container.data_dir, self._masked)
+        self.store = ExamStore(self._path)
+        self._documents = container.retrieval_engine.searched_documents
         self._lock = threading.Lock()
+        self._retired = False
+        self._working = False
         self._following = threading.RLock()
         self._followed: tuple[Any, ...] | None = None
         self.job: Job | None = None
+
+    def masking_note(self) -> str:
+        other = _exam_path(self._path.parent, not self._masked)
+        count = ExamStore.saved_count(other) if plain_file(other) else 0
+        if not count:
+            return ""
+        setting = "off" if self._masked else "on"
+        noun = "question" if count == 1 else "questions"
+        return f"{count} exam {noun} will reappear when you turn masking {setting}."
+
+    def stop_for_view_change(self) -> Job | None:
+        """A model may still be answering. Let the job close its own database when it finishes."""
+        with self._lock:
+            self._retired = True
+            if self._working and self.job is not None:
+                self.job.cancel(CHANGED)
+                return self.job
+            self.store.close()
+            return None
 
     def close(self) -> None:
         with self._lock:
@@ -111,9 +143,17 @@ class Exam:
 
     def _start(self, kind: str, minutes: float, work: Callable[[Job], Awaitable[str]]) -> Job:
         with self._lock:
+            if self._retired:
+                raise ExamError(CHANGED)
             if self.job is not None and self.job.running:
                 raise ExamError("The exam is already busy. Wait for it to finish or stop it first.")
             job = self.job = Job(kind, seconds=minutes * 60)
+            self._working = True
+
+        async def run(job: Job) -> str:
+            with using_view(self._container.retrieval_engine):
+                job.check()
+                return await work(job)
 
         def finished() -> None:
             self.store.add("model_calls", job.model_calls)
@@ -122,7 +162,12 @@ class Exam:
                 self.store.update_run(job.run_id, lambda run: run.update(
                     status="failed" if job.status == "failed" else "stopped", reason=job.message))
 
-        jobs.start(job, work, finished)
+            with self._lock:
+                self._working = False
+                if self._retired:
+                    self.store.close()
+
+        jobs.start(job, run, finished)
         return job
 
     def build(self, target: int | None = None, minutes: float = 60) -> Job:
@@ -162,7 +207,7 @@ class Exam:
         policy = self._container.config_store.read().retrieval.untrusted_directive_policy
         screener = SourceScreener(store, lambda: policy)
         usable, unsure = {}, set()
-        for doc in store.list():
+        for doc in self._documents.list():
             if not _is_ready(doc) or not doc.text.strip():
                 continue
             verdict = screener.assess(doc.id)
@@ -206,7 +251,7 @@ class Exam:
             changes = self.store.follow({s.id: s.digest for s in sources.values()}, busy,
                                         {s.id: s.trust for s in sources.values()})
             self._find_words(changes, busy)
-            self.forget_deleted()  # One may have been deleted since ``sources`` was read.
+            self._forget_missing(self.store, {d.id for d in self._container.document_store.list()})
             if unsure & self.store.document_ids():
                 raise ExamError("Some of your documents could not be read just now. Nothing was changed. Try again.")
         return sources, changes
@@ -237,23 +282,43 @@ class Exam:
         """Stored questions, with their quoted words looked up in the documents as they are now."""
         questions = self.store.questions(**which)
         for q in questions:
+            if self._masked:
+                original = self._container.document_store.get(q.origin_document_id) if q.origin_document_id else None
+                q.text, q.answer = masked_fields(original, q.text, q.answer)
             q.gold = [self._located(g) for g in q.gold]
         return questions
 
     def _text(self, document_id: str) -> str:
-        doc = self._container.document_store.get(document_id)
+        doc = self._documents.get(document_id)
         return own_words(doc) if doc else ""
 
     def _located(self, gold: Gold) -> Gold:
-        return replace(gold, spans=find_all(self._text(gold.document_id), gold.quote))
+        spans = find_all(self._text(gold.document_id), gold.quote)
+        # Check the old wording first. A new mask must not make a changed quote look like a match.
+        if self._masked and not spans:
+            quote, = masked_fields(self._container.document_store.get(gold.document_id), gold.quote)
+            return replace(gold, quote=quote, spans=())
+        return replace(gold, spans=spans)
 
-    def forget_deleted(self) -> int:
-        """Delete everything written from documents that are gone. Part of every document delete."""
-        gone = self.store.document_ids() - {d.id for d in self._container.document_store.list()}
+    @staticmethod
+    def _forget_missing(store: ExamStore, remaining: set[str]) -> int:
+        gone = store.document_ids() - remaining
         if not gone:
             return 0
-        removed = self.store.forget(gone)
+        removed = store.forget(gone)
         forget_texts()
+        return removed
+
+    def forget_deleted(self) -> int:
+        """A document delete also covers the exam of the other masking setting."""
+        remaining = {d.id for d in self._container.document_store.list()}
+        removed = self._forget_missing(self.store, remaining)
+        if plain_file(path := _exam_path(self._path.parent, not self._masked)):
+            other = ExamStore(path)
+            try:
+                removed += self._forget_missing(other, remaining)
+            finally:
+                other.close()
         return removed
 
     # --- shared steps ---
@@ -376,7 +441,7 @@ class Exam:
 
     def _still_says(self, question: Question, sources: dict[str, Source]) -> bool:
         """Whether the documents a question was just written from still have the text that was read."""
-        docs = ((self._container.document_store.get(d), sources.get(d)) for d in question.documents)
+        docs = ((self._documents.get(d), sources.get(d)) for d in question.documents)
         return all(doc and source and content_sha256(doc.text) == source.digest for doc, source in docs)
 
     def _too_few_refusals(self, side: str | None) -> bool:
@@ -522,9 +587,9 @@ class Exam:
                 q.answerable, q.held_out, q.style = False, True, "unanswerable"
 
     async def _write_pairs(self, job: Job, model: LocalModel, sources: dict[str, Source], wanted: int) -> None:
-        questions = self.store.questions()
+        questions = self.questions()
         have = sum(q.style == "two_passage" for q in questions)
-        facts = list({q.fact_id: q for q in questions if q.answerable and q.style != "two_passage" and q.gold}.values())
+        facts = list({q.fact_id: q for q in questions if q.answerable and q.style != "two_passage" and q.gold and q.gold[0].spans}.values())
         tried = set(self.store.get("tried_pairs", []))
         for a, b, link in linked_pairs(facts, sources):
             if have >= wanted or len(tried) >= 3 * wanted:
@@ -559,11 +624,12 @@ class Exam:
             raise ExamError("That document changed just now. Try again.")
         return self.questions(ids=[question.id])[0]
 
-    @staticmethod
-    def _locate(sources: dict[str, Source], document_id: str | None, quote: str, answer: str, text: str) -> Gold:
+    def _locate(self, sources: dict[str, Source], document_id: str | None, quote: str, answer: str, text: str) -> Gold:
         source = sources.get(document_id or "")
         if source is None:
             raise ExamError("Choose a document that is ready and not withheld.")
+        if self._masked:
+            text, answer, quote = masked_fields(self._container.document_store.get(source.id), text, answer, quote)
         span = find_quote(source.text, quote) if quote.strip() else None
         if span is None and quote.strip():
             raise ExamError("That quote is not in the document. Copy it exactly.")
@@ -648,14 +714,14 @@ class Exam:
     def _passages(self, positions: Iterable[Sequence[Any]]) -> list[Passage]:
         result = []
         for document_id, start, end in positions:
-            doc = self._container.document_store.get(document_id)
+            doc = self._documents.get(document_id)
             # A document that is gone keeps its place in the list, so the others keep their rank.
             result.append(Passage(document_id, doc.title if doc else "", start, end, self._text(document_id)[start:end]))
         return result
 
     async def _recheck_refusals(self, job: Job, searcher: Searcher, decider: Decider) -> None:
         """Text that changed may answer a question that had no answer. Those sit out until this has looked."""
-        waiting = [q for q in self.store.questions(status="needs_checking") if not q.answerable]
+        waiting = [q for q in self.questions(status="needs_checking") if not q.answerable]
         for number, q in enumerate(waiting):
             job.step("Checking the questions that should be refused", number, len(waiting))
             answered = await self._answered_elsewhere(job, searcher, q, decider, self._visible_to(q))
@@ -683,7 +749,10 @@ class Exam:
     def _state_key(self, config: AppConfig) -> str:
         """The settings, documents and screening a result is valid for."""
         store = self._container.document_store
-        return _digest(config.model_dump(mode="json"), store.get_revision(), store.get_screening_revision())
+        settings = config.model_dump(mode="json")
+        if self._masked:
+            settings["masking"] = self._container.retrieval_engine.searched_as
+        return _digest(settings, store.get_revision(), store.get_screening_revision())
 
     def _comparison(self, config: AppConfig, sources: dict[str, Source]) -> tuple[list[Question], str]:
         """The questions a comparison would ask now, and a key that is the same for the same comparison."""

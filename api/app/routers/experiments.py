@@ -17,6 +17,7 @@ from ..core.experiments import (
     with_ranking,
 )
 from ..core.hybrid_retrieval import EmbeddingModelPreset, need_whole_index
+from ..core.model_inputs import MaskingChanged
 from ..core.question_drafts import draft_questions
 from ..schemas.experiments import (
     ExperimentPromoteResponse,
@@ -108,6 +109,8 @@ async def run_experiment(
             ),
             timeout=120,
         )
+    except MaskingChanged as exc:
+        raise HTTPException(409, str(exc)) from exc
     except TimeoutError as exc:
         raise HTTPException(
             504, "Search comparison timed out. Try fewer questions."

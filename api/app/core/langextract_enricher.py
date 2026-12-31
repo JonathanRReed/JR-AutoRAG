@@ -11,6 +11,7 @@ from typing import Any
 
 from ..schemas.config import AppConfig, ProviderConfig, is_local_provider_url
 from .langextract_profiles import resolve_profile
+from .model_inputs import check_view, current_view
 from .own_files import OwnFiles
 from .paths import get_data_dir
 from .persistence import _atomic_write_text
@@ -198,7 +199,10 @@ class LangExtractEnricher:
             provider_kwargs=resolved_model["provider_kwargs"],
         )
 
+        view = current_view.get()
+
         def _run_extract() -> Any:
+            check_view(view)
             return lx.extract(
                 text_or_documents=bounded_text,
                 prompt_description=prompt_description,

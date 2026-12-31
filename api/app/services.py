@@ -531,8 +531,12 @@ class ServiceContainer:
                 self.retrieval_engine.set_bq_config(bq_config, enabled=bq_enabled, rebuild=not other_texts)
             if other_texts and not retrieval_config.masking:
                 self._leftovers.expect()  # Masking is only turned off once it is noted that files made from now on have to go again.
+            if other_texts:
+                self.retrieval_engine.view_ended.set()
             stored = persist() if persist is not None else None
         except BaseException as exc:
+            if other_texts:
+                self.retrieval_engine.view_ended.clear()
             # Restore keys before rebuilding search so the restored embedder reads the old key.
             key_restore_failed = False
             try:
@@ -546,7 +550,11 @@ class ServiceContainer:
             raise
         if other_texts:
             self._expect_leftovers()
+            stopped = self.exam.stop_for_view_change()
             self.retrieval_engine.start_over(retrieval_config)
+            self.exam = Exam(self)
+            self.exam.job = stopped
+            self.memory.clear_all()  # Shortened summaries belong to the previous view.
             self.orchestrator.forget_derived_artifacts(files=False)  # With masking on, ``Leftovers`` deletes them.
             get_cache_manager().queries.invalidate_all()
         # Clearing conversation memory and advancing the screening revision

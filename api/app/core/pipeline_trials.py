@@ -19,7 +19,9 @@ from ..model_store import LIGHT_MODELS, installed
 from ..schemas.experiments import PipelineCandidate, PipelineExperiment, PipelineResult
 from .chunking import RecursiveChunker
 from .experiments import improves, mrr
+from .model_inputs import MaskingChanged, check_view, using_view
 from .ollama_context import estimate, model_window
+from .document_view import mask_strings, search_masking, shown
 from .source_screening import SourceScreener
 
 # Reject oversize collections rather than silently evaluate a partial corpus.
@@ -161,6 +163,7 @@ class TrialIndex:
             raise PipelineTrialError("The collection has no searchable terms.")
         dense = None
         if encoder is not None:
+            check_view()
             dense = encoder.encode(
                 [text for _, text in chunks],
                 batch_size=16,
@@ -173,6 +176,7 @@ class TrialIndex:
         sparse = self.sparse.scores(question)
         scores = sparse.copy()
         if self.encoder is not None:
+            check_view()
             query = encode_query(
                 self.encoder,
                 [question],
@@ -211,7 +215,11 @@ async def compare_pipelines(payload: PipelineExperiment, container) -> PipelineR
     async with _LOCK:
         limit, seconds = BUDGETS[payload.budget]
         async with asyncio.timeout(seconds):
-            return await _compare(payload, container, limit, time.monotonic() + seconds)
+            try:
+                with using_view(getattr(container, "retrieval_engine", None)):
+                    return await _compare(payload, container, limit, time.monotonic() + seconds)
+            except MaskingChanged as exc:
+                raise PipelineTrialError(str(exc)) from exc
 
 
 async def _compare(payload, container, limit, deadline):
@@ -224,6 +232,7 @@ async def _compare(payload, container, limit, deadline):
     screening = screener.screening_revision()
 
     def unchanged():
+        check_view()
         if (
             revision != store.get_revision()
             or config != container.config_store.read()
@@ -235,6 +244,7 @@ async def _compare(payload, container, limit, deadline):
         if time.monotonic() >= deadline:
             raise TimeoutError
 
+    masked = bool(search_masking(config))
     redact = container.orchestrator.redact_for_policy
     documents = []
     total = 0
@@ -243,7 +253,7 @@ async def _compare(payload, container, limit, deadline):
             "processing_status", "ready"
         ) != "ready" or screener.is_withheld(doc.id):
             continue
-        text = redact(doc.text)
+        text = shown(container, doc, True).text if masked else redact(doc.text)
         total += len(text)
         if total > MAX_CHARACTERS or len(documents) >= 100:
             raise PipelineTrialError(
@@ -341,7 +351,7 @@ async def _compare(payload, container, limit, deadline):
                 if example.validation != validation:
                     continue
                 unchanged()
-                question = redact(example.question)
+                question = mask_strings(example.question) if masked else redact(example.question)
                 chunks = await asyncio.to_thread(index.retrieve, question, candidate)
                 unchanged()
                 ranks.append(
@@ -381,6 +391,7 @@ async def _compare(payload, container, limit, deadline):
                     }
                     if window.send:
                         options["num_ctx"] = window.tokens
+                    unchanged()
                     response = await client.post(
                         url + "/api/generate",
                         json={

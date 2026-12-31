@@ -138,6 +138,15 @@ class ExamStore:
         # A run that was going when the app stopped is not going any more.
         self._conn.execute("UPDATE runs SET status = 'stopped' WHERE status = 'running'")
 
+    @staticmethod
+    def saved_count(path: Path) -> int:
+        """Read only the count, without starting or updating the other exam."""
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            return conn.execute("SELECT count(*) FROM questions WHERE status IN ('active', 'needs_checking')").fetchone()[0]
+        finally:
+            conn.close()
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()

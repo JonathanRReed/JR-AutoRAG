@@ -32,6 +32,7 @@ from .binary_vector_store import (
 from .bq_retrieval import BQRetrievalConfig, RetrievalDebug, RetrievalModeV2, RetrievalTimings
 from .chunking import Chunk
 from .document_view import DocumentView
+from .model_inputs import check_view
 from .documents import Document
 from .hybrid_retrieval import (
     DEFAULT_INDEX_DIR,
@@ -906,6 +907,7 @@ class BQHybridRetrievalEngine(HybridRetrievalEngine):
 
     def _rerank_binary(self, query: str, results: list[MilvusSearchResult]) -> dict[str, float]:
         pairs = [(query, searched_text(r)) for r in results]
+        check_view(self.view_ended)
         scores = self._reranker.predict(pairs)
         return {result.chunk_id: float(score) for result, score in zip(results, scores, strict=False)}
 
