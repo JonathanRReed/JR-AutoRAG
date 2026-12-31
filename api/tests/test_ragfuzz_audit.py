@@ -85,11 +85,13 @@ def audit_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple
     )
 
     container = ServiceContainer(base_path=tmp_path / "data")
+    orchestrator = container.orchestrator
     app.dependency_overrides[get_container] = lambda: container
     try:
         yield TestClient(app), container
     finally:
         app.dependency_overrides.pop(get_container, None)
+        container.orchestrator = orchestrator
 
 
 def _poison(client: TestClient, content: str = "audit probe text MARKER-12345") -> dict[str, Any]:
