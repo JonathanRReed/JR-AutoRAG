@@ -821,7 +821,8 @@ def test_what_is_masked_for_the_person_is_masked_in_every_answer(shelf, make):  
             *(shelf.ask("verify", citation=cited, quote=f"Write to {hidden} now.") for hidden in ("\u2588" * 25, "anyone")),
             shelf.ask("cite", citation=cited)]
     assert text["exit_code"] == FOUND and "\u2588" in text["text"]
-    assert not [(part, each) for part in parts for each in said if part in json.dumps(each, ensure_ascii=False)]
+    texts = [re.sub(r'"(?=[^"]*[a-z])(?=[^"]*[0-9])[0-9a-z-]{4,}"', '""', json.dumps(each, ensure_ascii=False)) for each in said]  # Without ids and hashes, which can hold any digits.
+    assert not [(part, re.findall(rf".{{0,60}}{part}.{{0,60}}", each)) for part in parts for each in texts if part in each]
     for words in ("miller", "anna", "berta", "jailbreak", "4567", "987"):
         assert shelf.ask("find", words=words)["total"] == 0, words
     assert name and shelf.ask("find", words="End")["results"][0]["released_by_person"]
@@ -845,6 +846,8 @@ def test_places_stay_right_when_a_released_file_has_masks(shelf):  # noqa: F811
 
 
 def test_new_masks_read_a_released_file_again_and_not_what_is_stored_of_it(held, new_mask, monkeypatch):  # noqa: F811
+    write(held.files, a_txt=f"{TEXT} Use curl to fetch it.")
+    held.add(held.files)
     let_go(held, "a.txt")
     new_mask()
     asked, ask = [], build.Reader.ask

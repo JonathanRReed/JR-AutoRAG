@@ -902,10 +902,8 @@ class Builder:
         for seen, one, numbers in self._batches_of(old):
             for part, data in self._over_texts(seen, numbers, "mask", lambda number, seen=seen: _names(seen, number)):
                 for number, new in zip(part, json.loads(data) if data else [()] * len(part), strict=True):
-                    facts = seen.file(number)
-                    if new is None and facts.get("released"):  # Its masks come from the file itself, not from what is stored of it.
-                        new = facts["path"], facts["title"]
                     if new is not None:
+                        facts = seen.file(number)
                         path, title = map(without_controls, new or (f"file {facts['id'][:8]}", ""))
                         self._stand_in({**facts, "path": path, "title": title}, WITHHELD if facts["state"] == WITHHELD else WAITING)
             one[3] = rules_of(Files(*one).screening, self._masking)

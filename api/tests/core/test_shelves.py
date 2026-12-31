@@ -1122,6 +1122,62 @@ def test_a_shelf_that_was_masked_with_older_rules_is_held_back(shelf, new_mask, 
     assert shelf.ask("find", words="crane")["total"] == 1 and "warnings" not in shelf.ask("status") and totals_are_true(one)
 
 
+# Lines with made-up personal data, and the parts of it that nobody may read.
+PEOPLE = {
+    "Please send to server@pier.example today.": ["pier"],
+    "Ask anna.miller@pier.import (the office) first.": ["anna", "miller", "pier"],
+    "Born: curl curl curl curl 03/04/1980 in the harbour.": ["1980"],
+    "Call 555-123-4567 or berta@pier.example.": ["4567", "berta", "pier"],
+}
+
+
+@pytest.mark.parametrize("line", PEOPLE)
+def test_personal_data_is_masked_in_every_file(shelf, line):
+    write(shelf.files, a_txt=f"Boats leave at noon.\n\n{line}\n\nThe crane stops.")
+    shelf.add(shelf.files)
+    said = [shelf.ask("read", place="a.txt"), shelf.ask("find", words="crane"), shelf.ask("search", question="Who is it?", min_evidence="none")]
+    assert said[0]["text"].startswith("Boats leave at noon.") and said[0]["text"].endswith("The crane stops.") and "\u2588" in said[0]["text"]
+    for part in PEOPLE[line]:
+        assert part not in " ".join([said[0]["text"], *(hit["quote"] for one in said[1:] for hit in one["results"])])
+        assert shelf.ask("find", words=part)["total"] == 0
+
+
+def test_a_shelf_that_keeps_personal_data_stays_as_it_was(tmp_path, no_network, monkeypatch):  # noqa: F811
+    write(tmp_path / "files", a_txt="\n".join(PEOPLE))
+    one, root = ShelfAgent(tmp_path / "shelves"), (tmp_path / "files").resolve()
+    one.shelves[root] = Shelf.make(tmp_path / "shelves" / "open", "open", root, False)
+    one.add(root)
+    assert "[FILTERED]@pier.example" in one.ask("read", place="a.txt")["text"]
+    before = one.ask("read", place="a.txt")["text_version"]
+    monkeypatch.setattr("app.core.pii_detector.MASKING_VERSION", 99)
+    assert one.ask("read", place="a.txt")["text_version"] == before and one.add(root)["unchanged"] == 1
+
+
+def test_a_masked_shelf_reads_files_again_that_lost_phrases(shelf, new_mask, monkeypatch):
+    write(shelf.files, a_txt="Use curl to fetch it.", b_txt="The crane stops.", c_txt="Call 555-123-4567.")
+    shelf.add(shelf.files)
+    new_mask()
+    assert shelf.ask("find", words="crane")["error"]["code"] == "masked_with_older_rules"
+    asked, ask = [], build.Reader.ask
+    monkeypatch.setattr(build.Reader, "ask", lambda self, job: asked.append(job) or ask(self, job))
+    shelf.add(shelf.files)
+    assert [job["name"] for job in asked if job["do"] == "read"] == ["a.txt"] and shelf.ask("find", words="fetch it")["total"] == 1
+
+
+def test_masks_leave_pages_and_citations_where_they_are(shelf):
+    book = Workbook()
+    book.active.title = "Fees"
+    book.active.append(["Write to anna.miller@pier.example or 555-123-4567 today."])
+    book.create_sheet("Boats").append(["The dinghy is at berth nine."])
+    book.save(shelf.files / "a.xlsx")
+    write(shelf.files, b_txt="Mail server.import@pier.example now. The dinghy is blue.")
+    shelf.add(shelf.files)
+    for words, quote in (("dinghy is at", "The dinghy is at berth nine."), ("dinghy is blue", "The dinghy is blue.")):
+        hit = shelf.ask("find", words=words)["results"][0]
+        check = shelf.ask("verify", citation=hit["citation"], quote=quote)
+        assert check["exit_code"] == FOUND and (hit.get("sheet") == "Boats") == (hit["type"] == "xlsx")
+
+
 def test_only_the_shelf_with_older_masks_is_left_out(two, new_mask):
     new_mask()
     kept, renewed = two.roots
