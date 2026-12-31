@@ -6,6 +6,7 @@ The text of a held file isn't on the shelf, so it is read from the file again, i
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import pwd
@@ -188,8 +189,24 @@ class Taken(NamedTuple):
     noted: bool  # Whether there is a line for it in the log.
 
 
+def _not_taken_back(error: OSError, answers: bool) -> ShelfError:
+    full = error.errno in (errno.ENOSPC, errno.EDQUOT)
+    now = "This file is STILL in the answers." if answers else "This file is STILL released, and the next shelf update puts it in the answers."
+    why = "the disk is full" if full else f"the shelf could not be written: {error.strerror or error}"
+    return ShelfError("not_taken_back", f"{now} Its release could not be taken back, because {why}.",
+                      f"{'Make room on the disk that holds the shelf' if full else 'Put that right'}, then run the same command again.")
+
+
 def take_back(shelf: Shelf, name: str) -> Taken:
-    """Hold a file back again, at once. The line in the log comes afterwards, so that nothing about the log can stand in the way."""
+    """Hold a file back again, at once."""
+    try:
+        return _take_back(shelf, name)
+    except OSError as error:
+        raise _not_taken_back(error, _called(shelf, shelf.snapshot(), name)["state"] != WITHHELD) from None
+
+
+def _take_back(shelf: Shelf, name: str) -> Taken:
+    """The line in the log comes afterwards, so that nothing about the log can stand in the way."""
     with shelf.publish_lock():
         seen = shelf.snapshot()
         facts, releases = _called(shelf, seen, name), findings.decisions(seen.current)
@@ -197,7 +214,11 @@ def take_back(shelf: Shelf, name: str) -> Taken:
         if "mark" not in one and (facts["state"] == WITHHELD or not facts.get("released")):
             raise ShelfError("not_released", "Nobody has released this file.", "Nothing was changed.")
         current = seen.current if facts["state"] == WITHHELD else taken_out(seen.current, [facts])
-        _keep(shelf, current, {one_id: kept for one_id, kept in releases.items() if one_id != facts["id"]})
+        try:
+            _keep(shelf, current, {one_id: kept for one_id, kept in releases.items() if one_id != facts["id"]})
+        except OSError:
+            if (shelf.read_current() or seen.current)["generation"] == seen.current["generation"]:
+                raise  # Else it was written, and only the last step went wrong.
         noted = True
         try:
             _log(shelf, {"action": "take back", **_who(), "at": _now(), "file": path, "document_id": facts["id"], "sha256": one.get("sha256", ""),
