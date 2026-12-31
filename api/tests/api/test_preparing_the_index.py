@@ -23,7 +23,9 @@ from test_search_on_masked_text import GUEST, ONE, Model, Reader, _library, _ope
 
 from app.agent import layer
 from app.agent.contract import NOT_READY
+from app.core import auth as auth_module
 from app.core import hybrid_retrieval
+from app.core.auth import APIKeyAuth
 from app.core.document_view import MaskedStore
 from app.core.hybrid_retrieval import HybridRetrievalEngine
 from app.core.chunking import Chunk
@@ -271,7 +273,7 @@ def test_who_asks_while_the_words_are_read_is_told_how_far_it_is(tmp_path, monke
         container.orchestrator._provider = container.orchestrator._planner._provider = model = Model()
         engine, client = container.retrieval_engine, _client(container)
         _until(lambda: gate.read == 4 and engine.preparing().done == 7)  # All 11 are masked and 4 are read, which is half of each.
-        state, notice = {"ready": False, "step": "words", "done": 7, "total": 11}, "Your documents are being prepared: 7 of 11."
+        state, notice = {"ready": False, "step": "words", "percent": 60}, "Your documents are being prepared: 60%."
         assert client.get("/documents/preparing", headers=GUEST).json() == state
 
         began = time.monotonic()
@@ -305,6 +307,14 @@ def test_who_asks_while_the_words_are_read_is_told_how_far_it_is(tmp_path, monke
         container.close()
 
 
+def test_the_counts_are_only_said_without_access_keys(monkeypatch) -> None:
+    state = hybrid_retrieval.Preparing("words", 312, 1000)
+    assert (state.notice, state.as_field()) == ("Your documents are being prepared: 30%.", {"ready": False, "step": "words", "percent": 30})
+    monkeypatch.setattr(auth_module, "_auth_instance", APIKeyAuth(enabled=False))
+    assert state.notice == "Your documents are being prepared: 312 of 1,000."
+    assert state.as_field() == {"ready": False, "step": "words", "done": 312, "total": 1000}
+
+
 @pytest.mark.parametrize("step", ["words", "meaning"])
 def test_nothing_is_measured_before_the_index_stands(tmp_path, monkeypatch, step) -> None:
     model = _reads(monkeypatch)
@@ -326,7 +336,7 @@ def test_nothing_is_measured_before_the_index_stands(tmp_path, monkeypatch, step
             assert reply.json()["detail"].startswith("Not ready yet. ") and reply.json()["not_ready"]["step"] == step, path
         assert len(client.get("/evaluation/runs", headers=OWNER).json()) == runs
         if step == "meaning":  # The words are in, so questions are answered by words.
-            assert container.retrieval_engine.preparing().notice == "Search by meaning is being prepared: 0 of 11."
+            assert container.retrieval_engine.preparing().notice == "Search by meaning is being prepared: 0%."
             answered = client.post("/query", headers=GUEST, json={"question": "Who handles payroll?"})
             assert "not_ready" not in answered.json()
     finally:
