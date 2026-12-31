@@ -568,7 +568,7 @@ The older phrase filter still runs at ingest. It replaces a short list of known 
 
 **What is redacted when active:** the answer, the returned chunks and sources, step details, progress events, the stored trace, the query caches, conversation memory, trace bundles, training logs, evaluation results, and error messages sent to the client. Streaming stays incremental: text is released once no later token can change it. Identifiers, scores and timings pass through.
 
-**What is detected:** email addresses, phone numbers, US Social Security numbers, card numbers (16 digits, or 15 in the American Express grouping, Luhn checked, with an issuer prefix), IPv4 addresses, and dates next to a birth word. A value recognised anywhere in a request is redacted everywhere in that request's output, including where trimming removed the context that made it recognisable.
+**What is detected:** email addresses, North American phone numbers and others written with a country code and a space after it, US Social Security numbers, card numbers (16 digits, or 15 in the American Express grouping, Luhn checked, with an issuer prefix), IPv4 addresses, and dates next to a birth word. A value recognised anywhere in a request is redacted everywhere in that request's output, including where trimming removed the context that made it recognisable.
 
 **Limits:**
 

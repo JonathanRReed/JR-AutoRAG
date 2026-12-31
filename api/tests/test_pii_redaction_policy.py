@@ -1316,7 +1316,7 @@ def test_a_change_of_the_masking_is_noticed() -> None:
         pii_detector.left_beside_filtered))
     code += repr((pii_detector._NUMBER_SIGN, pii_detector._BEFORE_AT, pii_detector._BOUNDARY, pii_detector._JOINED_EMAIL, pii_detector._UNDERSCORES, pii_detector._DIGITS_BEFORE, pii_detector._DIGITS_AFTER,
                   pii_detector._ESCAPED_BREAK, pii_detector._WRITTEN_SSN, pii_detector._IP_BAD_BEFORE, pii_detector._IP_BAD_AFTER))
-    assert (pii_detector.MASKING_VERSION, hashlib.sha256(code.encode()).hexdigest()[:12]) == (4, "5006c6ba2e71"), \
+    assert (pii_detector.MASKING_VERSION, hashlib.sha256(code.encode()).hexdigest()[:12]) == (5, "d71fb978df23"), \
         "If mask_texts hides something else now, raise MASKING_VERSION. Then put the new digest here."
 
 

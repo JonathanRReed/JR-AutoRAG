@@ -513,7 +513,7 @@ def test_streaming_holds_back_enough_for_a_long_remembered_value():
     """A merged span can be longer than any single pattern match. The stream
     holds back enough to see a remembered value with spaces whole."""
     memory = PIIValueMemory()
-    long_value = "1234 5678 9012 3456 7890 1234 5678 9012 3456 7890"
+    long_value = " ".join(["1234 5678 9012 3456 7890"] * 3)
     assert len(long_value) > STREAM_HOLD_BACK
     memory._add(long_value, PIIType.CREDIT_CARD)
     memory._rebuild_lookup()
