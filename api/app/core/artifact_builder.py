@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -24,7 +25,9 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .own_files import OwnFiles
 from .paths import bind_to_data_dir, data_path, is_stale
+from .persistence_validation import validate_graph
 
 if TYPE_CHECKING:
     from .gatherer import EvidenceChunk
@@ -32,6 +35,25 @@ if TYPE_CHECKING:
     from .hierarchy import DocumentTree
     from .providers import LLMProvider
     from .source_screening import SourceScreener
+
+
+# Every form that ``get_corpus_version`` has had, and the word for a build without one.
+_NAMES = re.compile(
+    r"(?:graph|hierarchy)_(?:\d+|updating:\d+|manual_trigger"
+    r"|(?:\d+\.\d+|\d(?:\.\d+)?e[+-]\d+):\d+(?::no-vectors)?(?::no-reranker)?)\.json")
+
+
+def _wrote(name: str, data: Any) -> bool:
+    """Whether a graph or tree file has exactly what the builder writes, in this version and the ones before."""
+    if not _NAMES.fullmatch(name) or not isinstance(data, dict):
+        return False
+    if name.startswith("graph_"):
+        if data.keys() != {"entities", "relationships", "chunk_documents", "communities"}:
+            return False
+        validate_graph(data)
+        return True
+    return all(isinstance(tree, dict) and tree.keys() == {"doc_id", "node_count"} and tree["doc_id"] == doc_id
+               and type(tree["node_count"]) is int for doc_id, tree in data.items())
 
 
 class _Superseded(Exception):
@@ -144,6 +166,7 @@ class ArtifactBuilder:
         """
         self._persist_path = Path(persist_path) if persist_path is not None else data_path("artifacts")
         self._persist_path.mkdir(parents=True, exist_ok=True)
+        self._own = OwnFiles(self._persist_path, _NAMES, _wrote, atomic=True)
         self._progress = BuildProgress()
         self._on_progress = on_progress
         self._build_task: asyncio.Task | None = None
@@ -377,6 +400,7 @@ class ArtifactBuilder:
             with self._lock:
                 if not should_continue():
                     raise _Superseded
+                self._own.note(graph_path.name)
                 _atomic_write_text(graph_path, graph_data)
                 self._graph = graph
                 self._progress.graph_rag.status = ArtifactStatus.READY
@@ -467,6 +491,7 @@ class ArtifactBuilder:
             with self._lock:
                 if not self._is_current(generation):
                     raise _Superseded
+                self._own.note(hierarchy_path.name)
                 _atomic_write_text(hierarchy_path, json.dumps(tree_data, indent=2))
                 self._trees = trees
                 self._progress.raptor.status = ArtifactStatus.READY
@@ -540,12 +565,10 @@ class ArtifactBuilder:
             self._trees = {}
             # Files from every corpus version: each was written from text that
             # may since have been deleted.
-            for pattern in ("graph_*.json", "hierarchy_*.json"):
-                for path in self._persist_path.glob(pattern):
-                    try:
-                        path.unlink(missing_ok=True)
-                    except OSError as exc:
-                        failed = failed or exc
+            try:
+                self._own.delete(similar="*.json")
+            except OSError as exc:
+                failed = exc
         self._notify_progress()
         if failed is not None:
             raise failed

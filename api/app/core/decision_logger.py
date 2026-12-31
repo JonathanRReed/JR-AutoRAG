@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .own_files import plain_file
 from .paths import bind_to_data_dir, data_path, is_stale
 
 
@@ -106,7 +107,7 @@ def _flushed_at(path: Path) -> datetime | None:
     Only the files this logger writes: another .jsonl kept beside them is not
     ours to delete, whatever its name ends with.
     """
-    if path.stem[:-16] not in _LOG_NAMES or path.stem[-16:-15] != "_":
+    if path.stem[:-16] not in _LOG_NAMES or path.stem[-16:-15] != "_" or not plain_file(path):
         return None
     try:
         return datetime.strptime(path.stem[-15:], "%Y%m%d_%H%M%S").replace(tzinfo=UTC)

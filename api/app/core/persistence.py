@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -25,6 +26,7 @@ from typing import Any
 
 import numpy as np
 
+from .own_files import HALF_SAVED, plain_file, say_what_stays
 from .paths import bind_to_data_dir, data_path, is_stale
 from .telemetry import is_provider_error_answer
 from .persistence_validation import (
@@ -1014,6 +1016,12 @@ class IndexMetadata:
         return cls(**data)
 
 
+def half_written_index_file(index_name: str) -> re.Pattern[str]:
+    """The names that ``_atomic_write_text`` and ``_atomic_save_npy`` give to a file of this index until it is whole."""
+    return re.compile(rf"\.{re.escape(index_name)}_(?:embeddings\.npy|(?:chunks|metadata|graph|graph_metadata|trees|trees_metadata"
+                      rf"|bm25|tokenized|sparse_metadata)\.json){HALF_SAVED}")
+
+
 class IndexPersistence:
     """Persist and load FAISS/BM25 indexes to disk."""
 
@@ -1048,7 +1056,7 @@ class IndexPersistence:
 
     def remove_legacy_sparse_files(self, index_name: str) -> None:
         """Remove obsolete sparse and pickle index files for ``index_name``."""
-        for path in self._legacy_sparse_paths(index_name):
+        for path in filter(plain_file, self._legacy_sparse_paths(index_name)):
             try:
                 path.unlink(missing_ok=True)
             except OSError as exc:
@@ -1225,12 +1233,17 @@ class IndexPersistence:
             self._metadata_path(f"{index_name}_trees"),
         ]
         # A save that was killed leaves its half-written file.
-        first = None
+        first, stays = None, []
         for path in [*paths, *self._base_path.glob(f".{index_name}_*.tmp")]:
+            if path not in paths and not half_written_index_file(index_name).fullmatch(path.name) or not plain_file(path):
+                if os.path.lexists(path):
+                    stays.append(path.name)
+                continue
             try:
                 path.unlink(missing_ok=True)
             except OSError as exc:
                 first = first or exc
+        say_what_stays(self._base_path, stays)
         if first is not None:
             raise first
 
