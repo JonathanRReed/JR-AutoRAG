@@ -13,7 +13,7 @@ from test_adding_files import Vectors
 from test_screening_enforcement import DIRECTED_TEXT, FLAG_MARKER
 
 from app.agent import citations
-from app.agent.contract import COMMANDS, FOUND, NO_ACCESS, NOT_READY, NOTHING, BAD_INPUT, describe
+from app.agent.contract import COMMANDS, FOUND, NO_ACCESS, NOT_READY, NOTHING, BAD_INPUT, describe, serialize
 from app.agent.fold import Folded
 from app.agent.gate import Gate
 from app.agent.quotes import look_for, nearest, pairs_in
@@ -159,8 +159,10 @@ def test_one_passage_per_document(either, tmp_path):  # noqa: F811
 def test_limits_and_the_cursor(agent, tmp_path):  # noqa: F811
     many = tmp_path / "many"
     many.mkdir()
+    # Even with a short path the quote must put a hit above the minimum budget of 100 tokens.
+    rule = "The harbour crane stops in a storm. The operator checks the wind speed before each lift and records it in the log."
     for number in range(7):
-        (many / f"rule {number}.txt").write_text(f"Rule {number}: the harbour crane stops in a storm.")
+        (many / f"rule {number}.txt").write_text(f"Rule {number}: {rule}")
     agent.ask("index", paths=[str(many)])
     for command, args in (("search", {"question": "harbour crane", "profile": "words"}), ("find", {"words": "harbour crane"})):
         whole = agent.ask(command, **args, results=50, tokens=50_000)["results"]
@@ -171,16 +173,20 @@ def test_limits_and_the_cursor(agent, tmp_path):  # noqa: F811
             if (cursor := body["next_cursor"]) is None:
                 break
         assert pages == whole and len(whole) in (7, 8)  # The second round finds the new file too.
-        short = agent.ask(command, **args, tokens=400)
-        assert 0 < len(short["results"]) < len(whole) and short["next_cursor"]
+        # The absolute path counts towards the limit. Each result costs one token per four bytes, rounded up.
+        first, second = [(len(serialize(hit).encode()) + 3) // 4 for hit in whole[:2]]
+        short = agent.ask(command, **args, tokens=first + second)
+        assert short["results"] == whole[:2] and short["next_cursor"]
         small = agent.ask(command, **args, tokens=100)
         assert small["error"]["code"] == "token_limit_too_small"
         needed = int(small["error"]["example"].split()[-1])
+        assert needed == first
+        assert agent.ask(command, **args, tokens=needed - 1)["error"]["code"] == "token_limit_too_small"
         assert len(agent.ask(command, **args, tokens=needed)["results"]) == 1
         cursor = short["next_cursor"]
         other = agent.ask(command, **{**args, next(iter(args)): "harbour"}, cursor=cursor)
         assert other["error"]["code"] == "cursor_of_another_search"
-        (many / "new.txt").write_text(f"The harbour crane is new for {command}.")
+        (many / "new.txt").write_text(f"New for {command}: {rule}")
         agent.ask("index", paths=[str(many)])
         assert agent.ask(command, **args, cursor=cursor)["error"]["code"] == "cursor_expired"
 
