@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -22,6 +23,8 @@ from app.core.orchestrator import Orchestrator
 from app.core.eval_gates import BUILTIN_DATASETS, EvalThresholds, GatedEvaluator, install_builtin_datasets
 from app.core.install_report import _client_readiness_state
 from app.core.telemetry import PUBLIC_PROVIDER_ERROR_MESSAGE
+from app.schemas.config import AppConfig
+from app.services import get_container
 
 
 class FakeAuditOrchestrator:
@@ -217,10 +220,12 @@ async def test_eval_report_endpoint_returns_saved_artifact(tmp_path: Path) -> No
 
     previous_store = evaluation._eval_run_store
     evaluation._eval_run_store = run_store
+    app.dependency_overrides[get_container] = lambda: SimpleNamespace(config_store=SimpleNamespace(read=AppConfig))
     try:
         client = TestClient(app)
         response = client.get(f"/evaluation/runs/{result.run_id}/report")
     finally:
+        app.dependency_overrides.pop(get_container, None)
         evaluation._eval_run_store = previous_store
 
     assert response.status_code == 200
