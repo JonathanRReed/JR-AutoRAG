@@ -120,6 +120,19 @@ def test_the_same_question_gives_the_same_bytes_also_after_a_restart(agent, tmp_
     assert agent.raw("find", words="force majeure") == find
 
 
+def test_loading_the_model_does_not_change_a_word_lookup(agent, monkeypatch):  # noqa: F811
+    engine = agent.container.retrieval_engine
+    assert engine.wait_for_models(30)
+    before = agent.raw("find", words="force majeure")
+    words = agent.raw("search", question="force majeure", profile="words")
+    assert json.loads(before[1])["index"]["complete"]
+    monkeypatch.setattr(engine, "loading", lambda: True)
+    monkeypatch.setattr(agent.container.ingest, "unread", lambda: [agent.document("notes.txt").id])
+    assert not agent.ask("status")["index"]["complete"]
+    assert agent.raw("find", words="force majeure") == before
+    assert agent.raw("search", question="force majeure", profile="words") == words
+
+
 def test_nothing_good_enough_is_said_and_counted(either):  # noqa: F811
     body = search(either, "zebra quantum chromodynamics garden")
     assert (body["exit_code"], body["evidence"]["label"], body["results"]) == (NOTHING, "none", [])
@@ -543,7 +556,9 @@ def test_an_empty_index_and_a_file_that_waits(tmp_path, no_network, monkeypatch)
         one.container.document_store.add("late", "The late file has words.", {"processing_status": "processing"})
         status = one.ask("status")
         assert status["index"]["complete"] is False and [d["title"] for d in status["waiting"]] == ["late"]
-        assert one.ask("find", words="late file")["total"] == 1  # Found before it is indexed.
+        found = one.ask("find", words="late file")
+        assert found["total"] == 1  # Found before it is indexed.
+        assert found["index"]["complete"] is False and found["index"]["waiting"] == 1
         one.container.document_store.add("broken", "x", {"processing_status": "error"})
         assert [d["title"] for d in one.ask("status")["failed"]] == ["broken"]
     finally:
