@@ -180,9 +180,13 @@ jr-autorag shelf held contracts                # the list
 jr-autorag shelf held contracts 1a2b3c4d5e6f   # one file from it
 ```
 
-The second command reads the file again and shows its name, each sentence that holds it back and the text around it. Lines from the file begin with `|` or `>`, and `>` marks what was found. Signs that could steer your terminal are written out, such as `<U+001B>`. Personal data is masked if the shelf masks it.
+The second command reads the file again and shows its name, each sentence that holds it back and the text around it. That includes the title inside the file and the names of its sheets and attachments. It waits for Enter whenever the screen is full. Lines from the file begin with `|` or `>`, and `>` marks what was found. Signs that could steer your terminal are written out, such as `<U+001B>`. Personal data is masked if the shelf masks it.
 
-Then it asks whether you release this one file, and you type the number it shows. There's no way to release several files at once. After that the file can be found like any other, and every result, `read` and `verify` from it has the mark `released_by_person`. If an update is running, that one or the next one puts the file on the shelf. Phrases that JR AutoRAG replaces by `[FILTERED]` in every file stay replaced.
+Then it asks whether you release this one file, and you type the number it shows. There's no way to release several files at once. Screening can miss things, so if you don't know the file, open it and read it first.
+
+Some files can't be released: those with more than 1,000 such sentences, with one that goes on for thousands of letters, or where screening still finds something without the sentences you were shown. Then the command says so and doesn't ask.
+
+After the release the file can be found like any other, and every result, `read` and `verify` from it has the mark `released_by_person`. If an update is running, that one or the next one puts the file on the shelf. Phrases that JR AutoRAG replaces by `[FILTERED]` in every file stay replaced.
 
 **A release is for the file as you saw it.** The file is held back again, and the list says why, when:
 
@@ -198,9 +202,11 @@ jr-autorag shelf hold-file contracts 1a2b3c4d5e6f
 
 The file is gone from searches, `read` and old citations when the command ends. If an update is running, the file comes back to the list of held files with the next one.
 
-A file beside the shelf, such as `contracts.releases.log`, notes each release and each time one was taken back: the account, the time, the file with its SHA-256, and the version of the screening. If a release is cut off in the middle, there can be a line for one that didn't happen. The list shows how things stand.
+A file beside the shelf, such as `contracts.releases.log`, notes each release and each time one was taken back: the account, the time, the file with its SHA-256, and the version of the screening. If a release is cut off in the middle, there can be a line for one that didn't happen. Taking a release back also works when the note can't be written, and the command says that the line is missing. The list shows how things stand.
 
 Releases outlast updates and `shelf clean`. If you delete the folder of a shelf and build it again, they're gone, because the new shelf has a new key and knows nothing of the old one. Look at those files again then.
+
+**Use the same version of JR AutoRAG everywhere.** An older version that can't release files opens the same shelf, but shows released files without the mark `released_by_person`. If it updates the shelf, all releases are gone, and the next update with a newer version holds those files back again.
 
 **What this protects against, and what not.** Agents get no tool for this, and the two commands only exist at a terminal. They take no answer from a pipe, a file, an option or an environment variable. But a program that has a full shell under your account can open a terminal of its own and do whatever you can. So give an agent the MCP server or a [container that can only search](#one-server-two-people-three-shelves), not a shell with the account that keeps the shelves. Releasing a file needs the right to write to the shelf, so nobody can do it from such a container.
 

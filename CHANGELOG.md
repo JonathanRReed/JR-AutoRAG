@@ -38,7 +38,7 @@ Results that fit equally well now come in the order of their file names. So it m
 
 ### You can release a file that a shelf holds back
 
-Screening holds back some harmless files. `jr-autorag shelf held NAME` now lists them. With a file behind it, the command shows every sentence that holds the file back and the text around it. Then you can release that one file. `shelf hold-file` takes that back.
+Screening holds back some harmless files. `jr-autorag shelf held NAME` now lists them. With a file behind it, the command shows every sentence that holds the file back and the text around it. Then you can release that one file. If not all of it can be shown, the file stays held back. `shelf hold-file` takes a release back.
 
 Both commands only work for a person at a terminal. Agents have no tool for it. A release is for the file as you saw it: if the file changes, or a new version finds another sentence in it, it's held back again. Every answer from a released file says that a person released it. The rules for what is held back are the same as before.
 
