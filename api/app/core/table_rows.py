@@ -19,6 +19,9 @@ if TYPE_CHECKING:
     from .source_screening import SourceScreener
 
 
+_YEAR = re.compile(r"(?:19|20)\d\d(?:\s?[-–/]\s?\d{2,4})?\W?")
+
+
 @dataclass
 class Heading:
     start: int
@@ -62,6 +65,14 @@ def _prose(cell: str) -> bool:
     return len(cell) > 128 or ("." in cell and len(cell.split()) > 12)
 
 
+def _years(cells: list[str]) -> bool:
+    """Columns can be named by years in order. Then the heading looks like a row of figures."""
+    names = [cell for cell in cells[1:] if cell]
+    found = [int(cell[:4]) for cell in names if _YEAR.fullmatch(cell)]
+    return (len(found) == len(names) > 1 and not cells[0][:1].isdigit()
+            and found in (sorted(set(found)), sorted(set(found), reverse=True)))
+
+
 def _groups_columns(cells: list[str]) -> bool:
     return any(not cell or cell == cells[i - 1] for i, cell in enumerate(cells[1:], 1))
 
@@ -75,6 +86,7 @@ def read_rows(table: TableRows, continuations: set[int], start: int = 0, *, comm
     rows: list[tuple[int, str]] = []
     section = prior = ""
     skip = 0
+    figures = False
     if start and text[start - 1] != "\n":
         start = text.find("\n", start, end) + 1 or end
     for match in re.compile(r"^.*$", re.M).finditer(text, start, end):
@@ -114,9 +126,11 @@ def read_rows(table: TableRows, continuations: set[int], start: int = 0, *, comm
         # Once the headings are complete even an entirely textual row is data.
         heading = not key or not any(_NUMBER.match(c) for c in cells[1:])
         another = head and not rows and not section and _groups_columns(head.lines[-1])
+        years = _years(cells)
+        names = heading or years
         # Adjacent tables can restart the stub column, sometimes below a new group heading.
         restart = False
-        if head and heading and (rows or section):
+        if head and names and (rows or section):
             stub = head.lines[-1][0]
             restart = key == stub or (bool(section) and len(cells) != len(head.lines[-1]))
             if not restart and _groups_columns(cells):
@@ -125,9 +139,16 @@ def read_rows(table: TableRows, continuations: set[int], start: int = 0, *, comm
                 if stop >= 0:
                     below = _columns(text[following:stop], comma)
                     restart = bool(below and below[0] == stub)
-        if not head or (heading and (another or restart)):
-            if (not heading or "█" in line or "_REDACTED]" in line or any(map(_prose, cells))
-                    or (key and not any(ch.isalpha() for c in cells[1:] for ch in c))):
+            if not restart and figures and section and not rows and (years or all(sum(map(str.isalpha, c)) > 2 for c in cells[1:] if c)):
+                restart = not key
+                if key:
+                    # The heading of a next table, or a row with words among figures. A wrong heading is worse than none.
+                    head = None
+                    titles = []
+                    continue
+        if not head or names and (another or restart):
+            if (not names or "█" in line or "_REDACTED]" in line or any(map(_prose, cells))
+                    or (key and not years and not any(ch.isalpha() for c in cells[1:] for ch in c))):
                 head = None
                 titles = []
                 continue
@@ -145,10 +166,12 @@ def read_rows(table: TableRows, continuations: set[int], start: int = 0, *, comm
                 head = Heading(titles[0][0] if titles else at, match.end(), at, separator, [cells], title if len(title) <= 200 else "")
             section, prior, previous, rows = "", "", [], []
             titles = []
+            figures = False
             continue
         titles = []
         if not key or _prose(key) or (heading and len(cells) != len(head.lines[-1])):
             continue
+        figures = figures or not heading
         yield Row(at, match.end(), cells, head, section)
         rows.append((at, key))
         i = len(rows) - 1

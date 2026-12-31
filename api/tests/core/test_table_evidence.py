@@ -237,6 +237,31 @@ def test_numeric_key_repeated_across_tables_needs_distinct_context():
     assert not lookup("Lake and River seats in 2020?", text)
 
 
+@pytest.mark.parametrize("head, year", [("City | 2024 | 2025", "2025"), ("City | 2023/24 | 2024/25", "2024/25"), ("City | 2025 | 2024*", "2024")])
+def test_years_can_name_the_columns(head, year):
+    assert lookup(f"Bay in {year}?", f"{head}\nBay | 5 | 6\nElm | 7 | 8") == [head, "Bay | 5 | 6"]
+
+
+def test_documents_without_a_table_do_not_use_up_the_limit():
+    store = {str(i): Document(str(i), f"Note {i}", "Elm has a port for ships.", {}) for i in range(6)}
+    store["t"] = Document("t", "Ports", "Port | Ships\nElm | 17\nFir | 26", {})
+    hits = [EvidenceChunk(i, doc.title, doc.text[:20], 1, doc_id=i) for i, doc in store.items()]
+    assert [r.snippet for r in table_evidence("Elm ships?", hits, store, SourceScreener(store), None)] == ["Port | Ships", "Elm | 17"]
+
+
+def test_a_table_right_below_another_does_not_borrow_its_heading():
+    from app.core.table_rows import TableRows, read_rows
+
+    text = "Product | Units\nCar | 5\nRevenue\nMonth | USD\nMay | 100"
+    assert [row.cells for row in read_rows(TableRows(text, len(text)), set())] == [["Car", "5"]]
+    text = "Product | A | B | C | D\nCar | 5 | 2 | 1 | 3\nRevenue\n | Home | Home | Away | Away\nMonth | USD | EUR | USD | EUR\nMay | 9 | 8 | 7 | 6"
+    last = list(read_rows(TableRows(text, len(text)), set()))[-1]
+    assert (last.cells[0], last.section, last.heading.title) == ("May", "", "Revenue")
+    assert last.heading.lines == [["", "Home", "Home", "Away", "Away"], ["Month", "USD", "EUR", "USD", "EUR"]]
+    text = "Product | Units\nCar | 5\nBoats\nFerry | N/A\nTug | 3"
+    assert [(row.section, row.cells[0]) for row in read_rows(TableRows(text, len(text)), set())] == [("", "Car"), ("Boats", "Ferry"), ("Boats", "Tug")]
+
+
 def test_the_same_row_of_two_tables_goes_in_unless_the_title_decides():
     text = "\n\n".join(f"{name}\nMonth | Homes | Shops\nYear 2024\nMay | {n} | 8\nJune | 5 | 9\nYear 2025\nMay | {n + 1} | 7\nJune | 4 | 3"
                          for n, name in ((10, "Sales of power to customers (GWh)"), (20, "Revenue from sales of power to customers ($m)")))

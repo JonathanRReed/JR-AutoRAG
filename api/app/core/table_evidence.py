@@ -97,7 +97,9 @@ def table_evidence(query, chunks, store, screener, scope, tables=None):
     total = 0
     ids = dict.fromkeys(c.doc_id for c in chunks if c.doc_id and not c.source_document_ids
                         and (not scope or c.doc_id in scope))
-    for doc_id in list(ids)[:5]:
+    for doc_id in ids:
+        if len(tables) == 5:
+            break
         doc = store.get(doc_id)
         if not doc:
             continue
