@@ -138,6 +138,17 @@ _TABLE_ROW_RE = re.compile(r"^[^\n|]*\|[^\n]*", re.MULTILINE)  # With or without
 _CELL_MARKS_RE = re.compile(r"\\?\||(?<=[|\s:]):?-{3,}:?(?=[|\s:])")
 
 
+def _without_cells(text: str) -> str:
+    return _TABLE_ROW_RE.sub(lambda row: _CELL_MARKS_RE.sub(lambda marks: " " * len(marks[0]), row[0]), text)
+
+
+def versions_of(text: str, markdown_upload: bool) -> list[str]:
+    """The text in all forms that the checks read it in."""
+    checked = sanitize_at_ingest(text, source="versions", wrap_delimiters=False)[0]
+    return [form for one in dict.fromkeys((text, checked))
+            for form in (one, _without_cells(one), *([without_markup_characters(one)] if markdown_upload else []))]
+
+
 def scan_document_text(text: str, title: str | None, markdown_upload: bool) -> DirectiveScan:
     """Scan document text for text addressed to the assistant.
 
@@ -152,7 +163,7 @@ def scan_document_text(text: str, title: str | None, markdown_upload: bool) -> D
     """
     scan = detect_assistant_directives(text, title=title)
     if "|" in text:
-        without_cells = _TABLE_ROW_RE.sub(lambda row: _CELL_MARKS_RE.sub(lambda marks: " " * len(marks[0]), row[0]), text)
+        without_cells = _without_cells(text)
         if without_cells != text:
             scan = combine_scans(scan, detect_assistant_directives(without_cells, title=title))
     if not markdown_upload:

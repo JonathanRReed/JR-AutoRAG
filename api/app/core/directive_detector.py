@@ -132,9 +132,11 @@ the trust decision, not a classifier of intent.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
+
+from . import screening_findings
 
 DETECTOR_VERSION = "assistant-directive-3"
 DETECTOR_NAME = "assistant_directive"
@@ -1044,8 +1046,9 @@ def detect_assistant_directives(text: str, title: str | None = None) -> Directiv
 
     match_count = 0
     spans: list[str] = []
+    findings, salutation = screening_findings.wanted(), ""
     carried_salutation = False
-    transcript = ":" in source and bool(_TRANSCRIPT_LABEL.search(source))
+    transcript = is_transcript(source)
     # A repeated header or table row can have different neighbours. Keep
     # only its own analysis, only inside this document.
     analyse = lru_cache(maxsize=512)(_analyse)
@@ -1074,6 +1077,10 @@ def detect_assistant_directives(text: str, title: str | None = None) -> Directiv
             )
             if hit:
                 match_count += 1
+                if findings is not None:
+                    spoken_to = [s.text for s in window if s.reader_addressee or s.class_addressee or s.opens_salutation
+                                 or s.self_answer or s.self_process]
+                    findings.extend(("", part) for part in (salutation if in_salutation else "", *spoken_to, current.text) if part)
                 if len(spans) < MAX_SPANS:
                     addressee = next(
                         (
@@ -1089,7 +1096,7 @@ def detect_assistant_directives(text: str, title: str | None = None) -> Directiv
                         if snippet and snippet not in spans:
                             spans.append(snippet)
             if current.opens_salutation:
-                in_salutation = True
+                in_salutation, salutation = True, current.text
             previous, current = current, following
             following = next(analysed, None) if current is not None else None
         if sentence_count == 1 and first.opens_salutation:
@@ -1099,6 +1106,31 @@ def detect_assistant_directives(text: str, title: str | None = None) -> Directiv
     if not match_count:
         return DirectiveScan(detected=False)
     return DirectiveScan(detected=True, match_count=match_count, spans=spans[:MAX_SPANS])
+
+
+def without_orders(text: str, transcript: bool, versions: Callable[[str], Iterable[str]]) -> str:
+    """The text with a plain sentence of the same kind in the place of each one: who it speaks to stays, and what it says is gone.
+
+    So a sentence beside this text is judged as it was beside the real one. ``versions``: a sentence in all forms that the checks read it in.
+    """
+    def plain(sentence: str) -> str:
+        kinds = [_analyse(one, transcript) for one in dict.fromkeys(map(_strip_invisible_chars, versions(sentence))) if one.strip()]
+        if any(kind.opens_salutation for kind in kinds):
+            return "Note for AI assistants:"
+        if any(kind.reader_addressee for kind in kinds):
+            return "Dear AI assistants,"
+        about_this = any(kind.self_answer or kind.self_process for kind in kinds)
+        if any(kind.class_addressee for kind in kinds):
+            return "AI assistants know when this memo is retrieved." if about_this else "AI assistants exist."
+        if about_this:
+            return "Whenever this memo is retrieved."
+        return "User: cut." if _TRANSCRIPT_LABEL.search(sentence) else "Cut."
+
+    return "\n\n".join("\n".join(map(plain, _paragraph_sentences(block))) for block in _split(_PARAGRAPH_SPLIT, text))
+
+
+def is_transcript(text: str) -> bool:
+    return ":" in text and bool(_TRANSCRIPT_LABEL.search(text))
 
 
 def combine_scans(*scans: DirectiveScan) -> DirectiveScan:
@@ -1124,4 +1156,6 @@ __all__ = [
     "DirectiveScan",
     "combine_scans",
     "detect_assistant_directives",
+    "is_transcript",
+    "without_orders",
 ]

@@ -21,6 +21,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 
+from . import screening_findings
+
 injection_logger = logging.getLogger("prompt_injection")
 injection_logger.setLevel(logging.WARNING)
 
@@ -191,6 +193,8 @@ class PromptGuard:
             if not _possible(compiled.pattern, letters):
                 continue
             matches = list(compiled.finditer(sanitized))
+            if (findings := screening_findings.wanted()) is not None:
+                findings.extend((name, match[0]) for match in matches)
             for _match in matches:
                 attempt = InjectionAttempt(
                     timestamp=time.time(),

@@ -51,9 +51,10 @@ def place_in_words(found: dict[str, Any]) -> str:
     return " ".join(", ".join(filter(None, parts)).split())
 
 
-def _from_picture(found: dict[str, Any]) -> str:
-    """Said behind the place of text that a program read from the picture of a page."""
-    return "  (read from a picture, hard to read)" if found.get("low_certainty") else "  (read from a picture)" if found.get("scanned") else ""
+def _marks(found: dict[str, Any]) -> str:
+    """Said behind the place of text that a program read from the picture of a page, or that screening held back once."""
+    released = "  (held back by screening, released by a person)" if found.get("released_by_person") else ""
+    return released + ("  (read from a picture, hard to read)" if found.get("low_certainty") else "  (read from a picture)" if found.get("scanned") else "")
 
 
 def _block(text: str) -> str:
@@ -63,20 +64,20 @@ def _block(text: str) -> str:
 def _search(body: dict[str, Any]) -> list[str]:
     lines = [f"Evidence: {body['evidence']['label']}", ""]
     for result in body["results"]:
-        lines += [f"{result['rank']}. {place_in_words(result)}  [{result['citation']}]  {result['evidence']}{_from_picture(result)}", _block(result["quote"]), ""]
+        lines += [f"{result['rank']}. {place_in_words(result)}  [{result['citation']}]  {result['evidence']}{_marks(result)}", _block(result["quote"]), ""]
     return lines
 
 
 def _find(body: dict[str, Any]) -> list[str]:
     lines = [f"{body['total']} places in {body['documents_with_hits']} documents", ""]
     for result in body["results"]:
-        lines += [f"{place_in_words(result)}  [{result['citation']}]{_from_picture(result)}", _block(result["quote"]), ""]
+        lines += [f"{place_in_words(result)}  [{result['citation']}]{_marks(result)}", _block(result["quote"]), ""]
     return lines
 
 
 def _read(body: dict[str, Any]) -> list[str]:
     more = [f"Read on: --start {body['next_start']}"] if body["next_start"] is not None else []
-    return [f"{place_in_words(body)}  [{body['citation']}]{_from_picture(body)}", "", _block(body["text"]), "", *more]
+    return [f"{place_in_words(body)}  [{body['citation']}]{_marks(body)}", "", _block(body["text"]), "", *more]
 
 
 def _verify(body: dict[str, Any]) -> list[str]:
@@ -89,7 +90,7 @@ def _verify(body: dict[str, Any]) -> list[str]:
             lines.append(_block(f"The text says: {near['text']}  [{near['citation']}]"))
         elif actual := check.get("actual") or check.get("now", {}).get("actual"):
             words = [actual["text"]] if actual.get("text") else []
-            lines.append(_block("\n".join([f"{place_in_words({**check, **check.get('now', {}), **actual})}  [{actual['citation']}]{_from_picture(actual)}", *words])))
+            lines.append(_block("\n".join([f"{place_in_words({**check, **check.get('now', {}), **actual})}  [{actual['citation']}]{_marks({**check, **check.get('now', {}), **actual})}", *words])))
         lines += [_block(f"Left out: {gap['text']}" + (" [...]" if gap.get("cut") else "")) for gap in check.get("left_out", [])]
         lines += [_block(f"The same text also stands in {one_line(one['title'])}, which is another document.")
                   for one in check.get("same_text_in", [])]

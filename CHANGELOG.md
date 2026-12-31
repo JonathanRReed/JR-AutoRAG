@@ -36,6 +36,14 @@ When a new version has other rules for personal data, a shelf that was masked wi
 
 Results that fit equally well now come in the order of their file names. So it makes no difference whether a folder is a shelf of its own or part of a larger one. A shelf without files no longer stops a search on the other shelves.
 
+### You can release a file that a shelf holds back
+
+Screening holds back some harmless files. `jr-autorag shelf held NAME` now lists them. With a file behind it, the command shows every sentence that holds the file back and the text around it. Then you can release that one file. If not all of it can be shown, the file stays held back. `shelf hold-file` takes a release back.
+
+Both commands only work for a person at a terminal. Agents have no tool for it. A release is for the file as you saw it: if the file changes, or a new version finds another sentence in it, it's held back again. Every answer from a released file says that a person released it. The rules for what is held back are the same as before.
+
+Shelves that you already have open as before. [Files that are held back](docs/shelves.md#files-that-are-held-back) has the details, and what this doesn't protect against.
+
 ### Shelves can read scanned pages
 
 `shelf build --scans` or `shelf update --scans` reads pages that are pictures, after all other text. It's off until you ask for it. `shelf status` counts the pages and says about how long they take.
