@@ -674,8 +674,8 @@ def test_first_pages_come_first_and_their_citations_stay_good(slow, shelf):
     def looked(job, ask):
         order.append((job["name"], job["first"]))
         give_up = time.monotonic() + 20
-        while len(order) == 3 and not early and time.monotonic() < give_up:  # What was read before is shown by another thread.
-            if hits := ask("find", words="about pier 2").get("results"):
+        while len(order) == 3 and not early and time.monotonic() < give_up:  # Another thread shows what was read before, one file after the other.
+            if (hits := ask("find", words="about pier 2").get("results")) and ask("find", words="Notes on the harbour").get("results"):
                 early.append((hits[0], ask("find", words="about pier 5")))
                 one = Shelf(shelf._folder / "s")
                 counted.append((ask("status"), status_of(one, one.snapshot()), _described([one])["shelves"][0]))
