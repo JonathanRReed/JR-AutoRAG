@@ -89,6 +89,7 @@ from .source_screening import (
     screen_submitted_text,
     store_directive_scan,
     strip_server_owned_metadata,
+    text_to_store,
 )
 
 _UNLOADED: Any = object()
@@ -300,7 +301,7 @@ class IngestPipeline:
 
         markdown_upload = is_markdown_upload(meta)
         screening = screen_submitted_text(text, title, markdown_upload)
-        sanitized_text, guard_runs = screening.text, screening.guard_runs
+        sanitized_text, guard_runs = text_to_store(text, screening.text), screening.guard_runs
         all_attempts = [attempt for run in guard_runs for attempt in run]
         if all_attempts:
             threat_order = [ThreatLevel.NONE, ThreatLevel.LOW, ThreatLevel.MEDIUM, ThreatLevel.HIGH, ThreatLevel.CRITICAL]

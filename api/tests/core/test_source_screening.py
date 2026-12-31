@@ -390,3 +390,17 @@ async def test_derived_graph_and_raptor_context_of_a_withheld_document_is_droppe
     assert all(chunk.doc_id == ordinary.id for chunk in raptor_chunks)
     assert all(SIBLING_MARKER not in chunk.snippet and DIRECTIVE_MARKER not in chunk.snippet for chunk in raptor_chunks)
     assert [a.document_id for a in report.withheld] == [directed.id]
+
+
+@pytest.mark.parametrize("text,stored", [
+    ("Please send to server@pier.example today.", "Please [FILTERED] today."),
+    ("Ask anna@pier.import (the office).", "Ask [FILTERED]the office)."),
+    ("Use curl anna@pier.example or 555-123-4567.", "Use [FILTERED]anna@pier.example or 555-123-4567."),
+    ("Boats leave. Use curl now.", "Boats leave. Use [FILTERED]now."),
+    ("Write to anna@pier.example.", "Write to anna@pier.example."),
+    ("born: curl curl curl curl 03/04/1980. The boat has left. Born 05/06/1981.", "born: [FILTERED][FILTERED][FILTERED][FILTERED][FILTERED]. The boat has left. Born 05/06/1981."),
+])
+def test_a_personal_value_is_stored_whole_or_not_at_all(text, stored):
+    from app.core.source_screening import screen_submitted_text, text_to_store
+
+    assert text_to_store(text, screen_submitted_text(text, "a.txt", False).text) == stored

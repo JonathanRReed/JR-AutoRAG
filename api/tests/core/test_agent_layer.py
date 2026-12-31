@@ -424,6 +424,24 @@ def test_redacted_values_never_appear_and_places_stay(agent, tmp_path, monkeypat
     assert agent.ask("verify", citation=hit["citation"], quote="anna.berg@example.org")["checks"][0]["found"] is False
 
 
+@pytest.mark.parametrize("line,hidden", [
+    ("Please send to server@pier.example today.", ["pier"]),
+    ("Ask anna.miller@pier.import (the office) first.", ["anna", "miller", "pier"]),
+    ("Born: curl curl curl curl 03/04/1980 in the harbour.", ["1980"]),
+    ("Call 555-123-4567 or berta@pier.example, or curl it.", ["4567", "berta", "pier"]),
+])
+def test_personal_data_is_masked_in_every_document(agent, tmp_path, monkeypatch, line, hidden):  # noqa: F811
+    """Also when masking is only turned on after the document was added."""
+    (tmp_path / "more").mkdir()
+    (tmp_path / "more" / "pier list.txt").write_text(f"Boats leave at noon.\n\n{line}\n\nThe crane stops.")
+    agent.ask("index", paths=[str(tmp_path / "more")])
+    monkeypatch.setenv("AUTORAG_PII_REDACT", "true")
+    hit = agent.ask("find", words="crane stops")["results"][0]
+    text = " ".join(agent.ask("read", place=place)["text"] for place in (hit["citation"], hit["document_id"]))
+    assert "Boats leave at noon." in text and "[FILTERED]" in text and not [part for part in hidden if part in text]
+    assert agent.ask("verify", citation=hit["citation"], quote="The crane stops.")["exit_code"] == FOUND
+
+
 def test_another_keys_document_looks_like_none(agent, monkeypatch):  # noqa: F811
     citation = agent.ask("find", words="Cats are welcome")["results"][0]["citation"]
     document = agent.document("notes")

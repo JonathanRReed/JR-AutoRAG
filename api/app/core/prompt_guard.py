@@ -117,6 +117,24 @@ def _possible(pattern: str, letters: str) -> bool:
     return literals is None or any(word in letters for word in literals)
 
 
+def replace_whole_values(text: str, masked: str, spans: list[tuple[int, int]]) -> tuple[str, str]:
+    """Put ``[FILTERED]`` in these places of both texts. A place that begins or ends inside a value takes in all of it."""
+    texts: tuple[list[str], list[str]] = [], []
+    last = 0
+    for start, end in spans:
+        if end <= last:
+            continue
+        while start > last and masked[start - 1] == masked[start] == "\u2588":
+            start -= 1
+        while end < len(masked) and masked[end - 1] == masked[end] == "\u2588":
+            end += 1
+        for parts, whole in zip(texts, (text, masked), strict=True):
+            if start >= last:
+                parts += [whole[last:start], "[FILTERED]"]
+        last = end
+    return "".join([*texts[0], text[last:]]), "".join([*texts[1], masked[last:]])
+
+
 class PromptGuard:
     """Main class for prompt injection defense."""
 
@@ -225,6 +243,20 @@ class PromptGuard:
                 self._attempt_log.extend(attempts)
 
         return sanitized, attempts
+
+    def take_out(self, text: str, masked: str) -> tuple[str, str]:
+        """What ``sanitize`` leaves of a text, but without the whole of each value that a phrase shares a letter with.
+
+        ``masked`` is the same text with a block for each letter of a value. It is given back without the same places.
+        """
+        letters = _letters(text)
+        for compiled, _, _ in self._compiled_patterns:
+            if not _possible(compiled.pattern, letters):
+                continue
+            if spans := [match.span() for match in compiled.finditer(text)]:
+                text, masked = replace_whole_values(text, masked, spans)
+                letters = _letters(text)
+        return text, masked
 
     def should_block(self, text: str) -> bool:
         """Check if input should be blocked based on threat level."""
