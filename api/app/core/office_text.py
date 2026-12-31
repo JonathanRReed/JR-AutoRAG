@@ -470,9 +470,14 @@ def extract_docx_text(content: bytes, docx_mod: Any) -> str:
     if docx_mod:
         try:
             doc = docx_mod.Document(io.BytesIO(content))
-            parts = [para.text for para in doc.paragraphs if para.text and para.text.strip()]
-            for table in doc.tables:
-                for row in table.rows:
+            parts = []
+            for block in doc.iter_inner_content():
+                if isinstance(block, docx_mod.text.paragraph.Paragraph):
+                    if block.text.strip():
+                        parts.append(block.text)
+                    continue
+                # No empty line between two tables. What stands on both sides is screened as one.
+                for row in block.rows:
                     row_text = " | ".join(cell.text.strip() for cell in row.cells)
                     if row_text.strip(" |"):
                         parts.append(row_text)
