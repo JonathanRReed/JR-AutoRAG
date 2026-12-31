@@ -111,7 +111,7 @@ class ScreenedSourceOut(BaseModel):
         default=None,
         description=(
             "SHA-256 of the stored document text that was screened. Absent when the source "
-            "could not be resolved."
+            "could not be resolved, or when the document view is masked and the key may not verify documents."
         ),
     )
 

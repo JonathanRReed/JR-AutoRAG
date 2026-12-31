@@ -68,7 +68,8 @@ export function DocumentReaderDrawer({
 
     const isOpen = doc !== null;
     const docId = doc?.id ?? null;
-    const docDigest = doc?.content_sha256 ?? "";
+    // The hash can be empty. The version changes with the text too.
+    const docDigest = doc?.content_sha256 || doc?.citation_version || "";
 
     const cited = useMemo(
         () => (doc && citedPlace ? splitAtPlace(doc.text, doc.citation_version, citedPlace) : null),

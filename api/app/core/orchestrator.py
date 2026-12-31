@@ -5354,6 +5354,9 @@ Be helpful, accurate, and concise."""
         """
         progress = self._artifact_builder.progress
         payload = progress.to_dict()
+        for build in payload.values():
+            if isinstance(build, dict) and build.get("error"):
+                build["error"] = self.redact_for_policy(build["error"])
         payload.update({
             "graph_rag_status": progress.graph_rag.status.value,
             "raptor_status": progress.raptor.status.value,
@@ -5602,6 +5605,8 @@ Be helpful, accurate, and concise."""
             if hasattr(self._retrieval, "get_corpus_manifest")
             else {}
         )
+        if corpus.get("documents"):
+            corpus = {**corpus, "documents": [{**row, "title": self.redact_for_policy(row["title"])} for row in corpus["documents"]]}
         runtime_profile = (
             self._retrieval.get_runtime_profile()
             if hasattr(self._retrieval, "get_runtime_profile")

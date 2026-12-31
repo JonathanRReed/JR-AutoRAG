@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from ..core.audit import AuditAction
 from ..core.auth import get_auth
+from ..core.document_view import gives_hash, names_shown
 from ..core.documents import content_sha256
 from ..core.onboarding import get_sample_documents
 from ..core.prompt_guard import sanitize_at_ingest
@@ -34,6 +35,7 @@ from ..schemas.evaluation import (
 )
 from ..services import ServiceContainer, get_container
 from . import audit_trail
+from .query import without_hashes
 
 router = APIRouter(prefix="/evaluation", tags=["evaluation"])
 
@@ -106,7 +108,7 @@ async def run_evaluation(
         )
 
     tasks = [container.orchestrator.answer(q) for q in payload.questions]
-    responses = await asyncio.gather(*tasks)
+    responses = [without_hashes(answer, container, request) for answer in await asyncio.gather(*tasks)]
 
     avg_coverage = sum(r["metrics"].get("coverage", 0.0) for r in responses) / len(responses)
     avg_tokens = sum(r["metrics"].get("tokens", 0.0) for r in responses) / len(responses)
@@ -210,6 +212,16 @@ def _demo_reference(container: ServiceContainer) -> str | None:
     return None
 
 
+def _audit_shown(audit: dict[str, Any], container: ServiceContainer, request: Request) -> dict[str, Any]:
+    """What the run was made on, without the hashes of the documents for a caller who doesn't get them."""
+    corpus = audit.get("corpus")
+    if not corpus or gives_hash(container, request):
+        return audit
+    kept = {key: value for key, value in corpus.items() if key != "fingerprint"}
+    kept["documents"] = [{key: value for key, value in row.items() if key != "sha256"} for row in corpus.get("documents", [])]
+    return {**audit, "corpus": kept}
+
+
 @router.post("/batch/{set_name}", response_model=EvalRunResultSchema)
 async def run_batch_evaluation(
     set_name: str,
@@ -252,7 +264,7 @@ async def run_batch_evaluation(
             for r in result.individual_results
         ],
         duration_ms=result.duration_ms,
-        audit=result.audit,
+        audit=_audit_shown(result.audit, container, request),
         report_path=result.report_path,
         report_sha256=result.report_sha256,
     )
@@ -267,14 +279,14 @@ async def list_eval_runs(limit: int = 50):
 
 
 @router.get("/runs/{run_id}/report", response_model=dict[str, Any])
-async def get_eval_run_report(run_id: str, request: Request):
+async def get_eval_run_report(run_id: str, request: Request, container: ServiceContainer = Depends(get_container)):
     """Get the durable JSON report artifact for an evaluation run."""
     store = get_eval_run_store()
     report = store.get_report(run_id)
     if report is None:
         raise HTTPException(status_code=404, detail=f"Evaluation report '{run_id}' not found")
     audit_trail.record(request, AuditAction.EXPORT, {"kind": "evaluation_report", "run_id": run_id})
-    return report
+    return names_shown(container, report)
 
 
 @router.delete("/runs/{run_id}", status_code=204)

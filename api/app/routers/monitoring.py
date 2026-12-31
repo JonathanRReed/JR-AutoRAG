@@ -23,6 +23,7 @@ from ..core import retention
 from ..core.audit import AuditAction
 from ..core.cache import get_cache_manager
 from ..core.corpus_health import get_corpus_health_checker
+from ..core.document_view import names_shown
 from ..core.folder_watcher import (
     FolderWatcherConfig,
     WatchDirConflictError,
@@ -193,9 +194,17 @@ def get_quality_metrics(container: ServiceContainer = Depends(get_container)):
     }
 
 
+def _watcher_shown(container: ServiceContainer, status: dict[str, Any]) -> dict[str, Any]:
+    """The status without personal data in the names of files. The paths of the folders are settings, and are needed to remove one."""
+    names = {key: status[key] for key in ("dead_letter_files", "warnings", "last_scan_summary") if key in status}
+    roots = status.get("roots") or []
+    shown, warnings = names_shown(container, [names, [root.get("last_warning") for root in roots]])
+    return {**status, **shown, **({"roots": [{**root, "last_warning": warning} for root, warning in zip(roots, warnings, strict=True)]} if roots else {})}
+
+
 def _watcher_status_payload(container: ServiceContainer | None = None) -> dict[str, Any]:
     if container is not None:
-        return get_or_create_folder_watcher(container).get_status()
+        return _watcher_shown(container, get_or_create_folder_watcher(container).get_status())
     watcher = get_folder_watcher()
     if watcher is not None:
         return watcher.get_status()
@@ -283,7 +292,7 @@ def _build_detailed_health(container: ServiceContainer) -> dict[str, Any]:
                     f"{corpus_report.warning_count} warnings, "
                     f"{corpus_report.critical_count} critical"
                 ),
-                "stats": corpus_report.stats.to_dict(),
+                "stats": names_shown(container, corpus_report.stats.to_dict()),
             },
             "folder_watcher": watcher_status,
         },
@@ -322,7 +331,7 @@ async def add_watcher_dir(
         "path": payload.path,
         "watch_dir_count": len(status["watch_dirs"]),
     })
-    return status
+    return _watcher_shown(container, status)
 
 
 @router.delete("/watchers/dirs")
@@ -353,7 +362,7 @@ async def remove_watcher_dir(
         "path": target_path,
         "watch_dir_count": len(status["watch_dirs"]),
     })
-    return status
+    return _watcher_shown(container, status)
 
 
 @router.patch("/watchers/config")
@@ -378,7 +387,7 @@ async def update_watcher_config(
         "action": "folder_watcher_update_config",
         "fields": sorted(payload.model_fields_set),
     })
-    return status
+    return _watcher_shown(container, status)
 
 
 @router.post("/watchers/scan")
@@ -396,7 +405,7 @@ async def trigger_watcher_scan(
             "message": "Folder watcher is not enabled. Set AUTORAG_WATCH_DIRS or add a watched directory.",
         }
     else:
-        result = await watcher.scan_once(force=force, retry_failed=retry_failed)
+        result = names_shown(container, await watcher.scan_once(force=force, retry_failed=retry_failed))
 
     audit_trail.record(request, AuditAction.SYSTEM, {
         "action": "folder_watcher_scan",

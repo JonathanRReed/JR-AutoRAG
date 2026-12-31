@@ -23,7 +23,10 @@ class DocumentOut(BaseModel):
     )
     content_sha256: str = Field(
         default="",
-        description="SHA-256 of the document text returned in this record.",
+        description=(
+            "SHA-256 of the stored document text, which marking the document verified takes. Where the document view "
+            "masks personal data, ``text`` is the masked text, and a key that may not verify documents gets an empty hash if anything in it is masked."
+        ),
     )
     citation_version: str = Field(
         default="",
