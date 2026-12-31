@@ -221,7 +221,8 @@ def _audit_shown(audit: dict[str, Any], container: ServiceContainer, request: Re
     return {**audit, "corpus": kept}
 
 
-@router.post("/batch/{set_name}", response_model=EvalRunResultSchema)
+# ``masked`` is only there when it is set, as in the report that the checksum belongs to.
+@router.post("/batch/{set_name}", response_model=EvalRunResultSchema, response_model_exclude_unset=True)
 async def run_batch_evaluation(
     set_name: str,
     request: Request,

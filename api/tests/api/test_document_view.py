@@ -611,3 +611,18 @@ def test_saved_questions_follow_the_current_view(own_computer, monkeypatch, reda
         else:
             assert "[EMAIL_REDACTED]" in values[0] and PHONE not in values[2], route
     assert path.read_bytes() == before and bundle.query == question
+
+
+@pytest.mark.parametrize("masked", [True, False])
+def test_a_new_run_gives_the_same_report_as_its_download(own_computer, monkeypatch, masked):
+    from app.core.golden_eval import report_digest
+
+    if masked:
+        monkeypatch.setenv("AUTORAG_PII_REDACT", "true")
+    client = own_computer.client
+    assert client.post("/evaluation/golden-sets", json={"name": f"for {EMAIL}", "cases": [{"id": "a", "question": f"Who is {EMAIL}?"}]}).status_code == 200
+    run = client.post(f"/evaluation/batch/for {EMAIL}").json()
+    report = client.get(f"/evaluation/runs/{run['run_id']}/report").json()
+    assert run == report
+    assert report_digest(run) == run["report_sha256"]
+    assert ("masked" in run) is masked and (EMAIL in json.dumps(run)) is not masked
