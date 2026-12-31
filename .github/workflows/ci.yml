@@ -43,9 +43,9 @@ jobs:
       - run: uv run ruff check . --select F821,F811,E9 --output-format=github
       - run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            uv run pytest tests/ -v --tb=short --ignore=tests/__pycache__ --ignore=tests/core/test_directive_detector.py -x --timeout=60 -k 'not document_ingest_query_and_evaluation'
+            uv run pytest tests/ -v --tb=short --ignore=tests/__pycache__ --ignore=tests/core/test_directive_detector.py -x --timeout=60 -n auto --dist loadfile -k 'not document_ingest_query_and_evaluation'
           else
-            uv run pytest tests/ -v --tb=short --ignore=tests/__pycache__ --ignore=tests/core/test_directive_detector.py -x --timeout=60
+            uv run pytest tests/ -v --tb=short --ignore=tests/__pycache__ --ignore=tests/core/test_directive_detector.py -x --timeout=60 -n auto --dist loadfile
           fi
       - run: uv run python -c "from app.main import app; print('API imports OK')"
 
