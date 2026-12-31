@@ -143,6 +143,13 @@ export function ConfidenceIndicator({
     const Icon = config.Icon;
     const percentage = Math.round(confidence * 100);
     const shown = hasPercentage(confidence, measured) ? `${percentage}%` : null;
+    // `generation` is left out: it is the score before any limit, so it would show the certainty that was not measured.
+    const checks = ([
+        ["Retrieval", factors?.retrieval],
+        ["Citations", factors?.citation],
+        ["Evidence", factors?.evidence],
+        ["Coverage", factors?.coverage],
+    ] as const).filter(([, value]) => value !== undefined);
 
     if (compact) {
         return (
@@ -232,36 +239,28 @@ export function ConfidenceIndicator({
                 </div>
             )}
 
-            {factors && Object.keys(factors).length > 0 && (
+            {checks.length > 0 && (
                 <div className="space-y-2 border-t border-border/60 pt-3">
                     <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                         <Info className="h-3.5 w-3.5 opacity-70" aria-hidden="true" />
                         <span>{abstained ? "Evidence quality" : "Confidence factors"}</span>
                     </div>
                     <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
-                        {[
-                            ["Retrieval", factors.retrieval],
-                            ["Generation", factors.generation],
-                            ["Citations", factors.citation],
-                            ["Evidence", factors.evidence],
-                            ["Coverage", factors.coverage],
-                        ].map(([label, value]) => {
-                            const clampedValue = value !== undefined ? Math.max(0, Math.min(1, Number(value))) : undefined;
+                        {checks.map(([label, value]) => {
+                            const clampedValue = Math.max(0, Math.min(1, Number(value)));
                             return (
-                                clampedValue !== undefined && (
-                                    <div key={String(label)} className="group flex items-center justify-between">
-                                        <span className="text-muted-foreground transition-colors group-hover:text-foreground">{label}</span>
-                                        <div className="flex items-center gap-2">
-                                            <div className="h-1 w-12 overflow-hidden rounded-full bg-muted">
-                                                <div
-                                                    className={`h-full rounded-full transition-[width] duration-200 ease-[var(--ease-out)] ${clampedValue > 0.7 ? "bg-primary/80" : clampedValue > 0.4 ? "bg-secondary" : "bg-destructive/80"}`}
-                                                    style={{ width: `${clampedValue * 100}%` }}
-                                                />
-                                            </div>
-                                            <span className="font-mono font-medium tabular-nums text-foreground/85">{Math.round(clampedValue * 100)}%</span>
+                                <div key={label} className="group flex items-center justify-between">
+                                    <span className="text-muted-foreground transition-colors group-hover:text-foreground">{label}</span>
+                                    <div className="flex items-center gap-2">
+                                        <div className="h-1 w-12 overflow-hidden rounded-full bg-muted">
+                                            <div
+                                                className={`h-full rounded-full transition-[width] duration-200 ease-[var(--ease-out)] ${clampedValue > 0.7 ? "bg-primary/80" : clampedValue > 0.4 ? "bg-secondary" : "bg-destructive/80"}`}
+                                                style={{ width: `${clampedValue * 100}%` }}
+                                            />
                                         </div>
+                                        <span className="font-mono font-medium tabular-nums text-foreground/85">{Math.round(clampedValue * 100)}%</span>
                                     </div>
-                                )
+                                </div>
                             );
                         })}
                     </div>

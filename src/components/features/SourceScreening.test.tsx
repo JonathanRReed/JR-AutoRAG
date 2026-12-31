@@ -21,9 +21,11 @@ const { createRoot } = await (async () => {
 const { WithheldSourcesNotice, FlaggedSourcesNote } = await import("./SourceScreening");
 const { ChatInterface } = await import("./ChatInterface");
 const { ConfidenceIndicator } = await import("./ConfidenceIndicator");
+const { TraceLog } = await import("./TraceLog");
 const { ToastProvider } = await import("@/components/ui/toast");
 const { requestDocumentTrust, trustPath } = await import("@/lib/document-trust");
 type QueryResponse = import("@/types").QueryResponse;
+type TraceOut = import("@/types").TraceOut;
 type ScreenedSource = import("@/types").ScreenedSource;
 
 let container: HTMLElement;
@@ -406,10 +408,29 @@ describe("confidence indicator", () => {
 
     test("a model that was not measured gets a word and no percentage", async () => {
         const result = baseResult();
-        result.confidence = { overall: 0.5, measured: false, factors: {}, capped_by: [], uncapped: 1 };
+        result.confidence = { overall: 0.5, measured: false, factors: { retrieval: 0.9, generation: 1, citation: 0.8 }, capped_by: [], uncapped: 1 };
         await renderChat(result);
         expect(container.textContent).toContain("Medium Confidence");
-        expect(container.textContent).not.toMatch(/\b(50|100)%/);
+        expect(container.textContent).not.toMatch(/(50|100)%/);
+        expect(container.textContent).toContain("Retrieval90%");
+        expect(container.textContent).toContain("Citations80%");
+    });
+
+    test("a measured answer never shows the score from before the limit", async () => {
+        await render(createElement(ConfidenceIndicator, { confidence: 0.7, measured: true, factors: { generation: 1, citation: 0.8 } }));
+        expect(container.textContent).toContain("70%");
+        expect(container.textContent).not.toMatch(/100%|Generation/);
+    });
+
+    test("the run log leaves out the number the review gave itself", async () => {
+        const trace: TraceOut = { id: "t1", prompt: "How long?", answer: "Seven years.", metrics: {},
+            steps: [{ name: "reflection", status: "completed", duration_ms: 1, details: { quality: "good", confidence: 1, should_retry: false } }] };
+        await render(createElement(TraceLog, {
+            isEvaluating: false, handleEvaluation: () => {}, evaluationSummary: "", formatNumber: String, traces: [trace],
+        }));
+        for (const button of buttons().filter(node => node.getAttribute("aria-expanded") === "false")) await click(button);
+        expect(container.textContent).toContain("quality:good");
+        expect(container.textContent).not.toContain("confidence:");
     });
 
     test("an older response without caps still renders a 0 score as Unknown", async () => {
