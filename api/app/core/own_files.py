@@ -12,7 +12,6 @@ the next start with the disk deletes them.
 from __future__ import annotations
 
 import errno
-import glob
 import hashlib
 import json
 import logging
@@ -36,11 +35,27 @@ _ANY = "0" * 64  # Instead of a fingerprint: a half-written file. Its name was n
 _list_lock = threading.RLock()
 
 
-def plain_file(path: Path) -> bool:
+def plain_file(path: Path, strict: bool = False) -> bool:
+    """``strict``: raise if the folder doesn't let us see. Whoever deletes must not take that for a file that is gone."""
     try:
         return stat.S_ISREG(path.lstat().st_mode)
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError:
+        if strict:
+            raise
+        return False
+
+
+def is_gone(path: Path) -> bool:
+    """Whether nothing is there, for sure."""
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
 
 
 def is_linked(folder: Path) -> bool:
@@ -103,7 +118,7 @@ class OwnList:
             try:
                 yield begin
             finally:
-                self.drop(name for name in begun if not os.path.lexists(self._folder / name))
+                self.drop(name for name in begun if is_gone(self._folder / name))
 
     def remove_half_written(self) -> None:
         """At the start: what a save left that was killed. Nobody is saving while this holds the lock."""
@@ -112,7 +127,7 @@ class OwnList:
         with self.alone() as locked:
             for name in names if locked else ():
                 try:
-                    if plain_file(self._folder / name):
+                    if plain_file(self._folder / name, strict=True):
                         (self._folder / name).unlink(missing_ok=True)
                     self.drop([name])
                 except OSError as error:  # The next start tries again.
@@ -179,7 +194,7 @@ class OwnList:
     def drop_gone(self) -> None:
         """Take off all names without a file. Under the lock, because a name comes into the list before its file is there."""
         def gone() -> list[str]:
-            return [name for name in self.names() if not os.path.lexists(self._folder / name)]
+            return [name for name in self.names() if is_gone(self._folder / name)]
 
         if gone():
             with self.alone():
@@ -252,6 +267,8 @@ def not_deleted(container: Any) -> dict[str, str]:
     if away := [name for name in FOLDERS if is_away(data_dir / name)]:
         left.append(f"The app's own files in {' and '.join(away)} couldn't be removed because that disk isn't connected; "
                     "the app removes them the next time it starts with the disk.")
+    if marked := [name for name in FOLDERS if name not in away and OwnList(data_dir / name).names("-")]:
+        left.append(f"Some of the app's own files in {' and '.join(marked)} couldn't be removed; the app tries again the next time it starts.")
     if logs := get_decision_logger().what_stays():
         left.append(logs)
     return {"not_deleted": " ".join(left)} if left else {}
@@ -298,7 +315,8 @@ class OwnFiles:
         except OSError as error:  # The next start tries again. The app works without these files.
             logger.warning("%s could not be looked through: %s", self._folder, type(error).__name__)
 
-    def _made_from(self, path: Path) -> set[str] | None:
+    def _made_from(self, path: Path, strict: bool = False) -> set[str] | None:
+        """``strict``: raise if a file with a name of the app can't be read."""
         if not self._readable.fullmatch(path.name) or not plain_file(path):
             return None
         try:
@@ -306,7 +324,9 @@ class OwnFiles:
                 if not file.read(len(self._begins[1])).startswith(self._begins):
                     return None
             return self._documents(path.name, json.loads(path.read_bytes()))
-        except Exception:  # It can hold anything.
+        except Exception as error:  # It can hold anything.
+            if strict and isinstance(error, OSError) and self._names.fullmatch(path.name) and not is_gone(path):
+                raise
             return None
 
     def _is_half(self, name: str, noted: dict[str, set[str]]) -> bool:
@@ -316,11 +336,11 @@ class OwnFiles:
     def _is_ours(self, path: Path, noted: dict[str, set[str]]) -> bool:
         if is_linked(self._folder):
             return self._list.holds(path, strict=True, noted=noted)
-        if not plain_file(path):
+        if not plain_file(path, strict=True):
             return False
         if self._is_half(path.name, noted):
             return True
-        return bool(self._names.fullmatch(path.name)) and path.name in noted or self._made_from(path) is not None
+        return bool(self._names.fullmatch(path.name)) and path.name in noted or self._made_from(path, strict=True) is not None
 
     def delete(self, similar: str) -> None:
         """Delete all of them. What ``similar`` matches and stays is named in the log. Every file is tried; the first failure is raised."""
@@ -349,11 +369,12 @@ class OwnFiles:
             return
         if self._half is not None:  # What a killed save left of it. Another installation can have a document with the same id.
             noted = self._list.names() if is_linked(self._folder) else None
-            for half in self._folder.glob(f".{glob.escape(name)}.*.tmp"):
-                if re.fullmatch(re.escape(f".{name}") + HALF_SAVED, half.name) and plain_file(half) and (noted is None or half.name in noted):
+            half_name = re.compile(re.escape(f".{name}") + HALF_SAVED)
+            for half in self._folder.iterdir() if self._folder.is_dir() else ():
+                if half_name.fullmatch(half.name) and (noted is None or half.name in noted) and plain_file(half, strict=True):
                     half.unlink(missing_ok=True)
                     self._list.drop([half.name])
-        if os.path.lexists(path):
+        if not is_gone(path):
             if self._is_ours(path, self._list.prints()):
                 path.unlink(missing_ok=True)
                 self._list.drop({name})

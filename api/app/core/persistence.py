@@ -26,7 +26,7 @@ from typing import Any
 
 import numpy as np
 
-from .own_files import HALF_SAVED, OwnList, is_away, is_linked, plain_file, say_what_stays
+from .own_files import HALF_SAVED, OwnList, is_away, is_gone, is_linked, plain_file, say_what_stays
 from .paths import bind_to_data_dir, data_path, is_stale
 from .telemetry import is_provider_error_answer
 from .persistence_validation import (
@@ -1289,13 +1289,13 @@ class IndexPersistence:
             nonlocal first
             failed = None
             for path in files:
-                if plain_file(path):
-                    try:
+                try:
+                    if plain_file(path, strict=True):
                         path.unlink(missing_ok=True)
-                    except OSError as exc:
-                        failed = failed or exc
-                elif os.path.lexists(path):
-                    stays.append(path)
+                    elif not is_gone(path):
+                        stays.append(path)
+                except OSError as exc:
+                    failed = failed or exc
             first = first or failed
             return failed is None
 
@@ -1315,10 +1315,10 @@ class IndexPersistence:
             whole = ours(metadata)
             # An earlier version kept no list. Then only the metadata tells whose the other files are.
             mine = [path for path in files if whole and path.name not in noted or ours(path)]
-            stays += [path for path in files if path not in mine and os.path.lexists(path)]
+            stays += [path for path in files if path not in mine and not is_gone(path)]
             if delete(mine) and whole or not linked:
                 delete([metadata])
-            elif os.path.lexists(metadata):
+            elif not is_gone(metadata):
                 stays.append(metadata)
         # A save that was killed leaves its half-written file.
         for path in self._base_path.glob(f".{index_name}_*.tmp"):

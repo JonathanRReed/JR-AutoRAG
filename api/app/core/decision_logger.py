@@ -104,13 +104,13 @@ class HardNegativeExample:
 _LOG_NAMES = frozenset({"gate_decisions", "route_decisions", "retrieval_verdicts", "answer_quality", "hard_negatives"})
 
 
-def _flushed_at(path: Path) -> datetime | None:
+def _flushed_at(path: Path, strict: bool = False) -> datetime | None:
     """When this logger flushed ``path``, or None if it is not a file this logger writes.
 
     Only the files this logger writes: another .jsonl kept beside them is not
     ours to delete, whatever its name ends with.
     """
-    if path.stem[:-16] not in _LOG_NAMES or path.stem[-16:-15] != "_" or not plain_file(path):
+    if path.stem[:-16] not in _LOG_NAMES or path.stem[-16:-15] != "_" or not plain_file(path, strict):
         return None
     try:
         return datetime.strptime(path.stem[-15:], "%Y%m%d_%H%M%S").replace(tzinfo=UTC)
@@ -418,9 +418,9 @@ class RAGDecisionLogger:
             self._own.remove_half_written()
             noted = self._own.prints()
             for path in self.log_dir.glob("*.jsonl"):
-                if _flushed_at(path) is None:
-                    continue
                 try:
+                    if _flushed_at(path, strict=True) is None:
+                        continue
                     if is_linked(self.log_dir) and not self._own.holds(path, strict=True, noted=noted):
                         stays.append(path.name)
                         continue

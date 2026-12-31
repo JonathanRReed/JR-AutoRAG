@@ -14,6 +14,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -29,7 +30,7 @@ from app.core.documents import Document
 from app.core.gatherer import EvidenceChunk
 from app.core.hybrid_retrieval import HybridRetrievalEngine
 from app.core.langextract_enricher import LangExtractEnricher
-from app.core.own_files import LIST, OwnList, finish_deletions
+from app.core.own_files import LIST, OwnList, finish_deletions, not_deleted
 from app.core.persistence import IndexMetadata, IndexPersistence
 from app.main import app
 from app.routers import ragfuzz_audit
@@ -698,6 +699,54 @@ def test_a_linked_folder_that_cannot_be_listed_does_not_stop_the_start(tmp_path)
             assert container.document_store.list() == []
     finally:
         (shared / "extractions").chmod(0o700)
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root can open everything")
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("folder", ["artifacts", "extractions", "indexes", "rag_training_logs"])
+def test_a_delete_fails_when_a_folder_does_not_let_it_see_its_files(tmp_path, folder, linked) -> None:
+    place = tmp_path / ("shared" if linked else folder)
+    place.mkdir()
+    if linked:
+        (tmp_path / folder).symlink_to(place, target_is_directory=True)
+    if folder == "artifacts":
+        builder = ArtifactBuilder(str(tmp_path / folder))
+        builder._own.note("graph_3.json", json.dumps(GRAPH))
+        (place / "graph_3.json").write_text(json.dumps(GRAPH))
+        ways = [builder.reset]
+    elif folder == "extractions":
+        facts = LangExtractEnricher(data_dir=tmp_path)
+        facts.persist_artifact(GONE, FACTS)
+        ways = [facts.delete_all_artifacts, lambda: facts.delete_artifact(GONE)]
+    elif folder == "indexes":
+        index = IndexPersistence(tmp_path / folder)
+        index.save_graph("default", GRAPH, IndexMetadata(corpus_version="1", config_hash="c", chunk_count=1, created_at=1.0))
+        ways = [lambda: index.delete_index("default")]
+    else:
+        logs = RAGDecisionLogger(tmp_path / folder)
+        logs.log_gate_decision("question", "retrieve", 1.0, "question")
+        logs.flush()
+        ways = [logs.clear]
+    held = {path.name: path.read_bytes() for path in place.iterdir()}
+    own = OwnList(tmp_path / folder)
+    noted = own.prints()
+    assert held and noted.keys() == (set() if folder == "indexes" and not linked else held.keys())
+    place.chmod(0o600)
+    try:
+        for way in ways:
+            if folder == "indexes" and linked:  # A new index takes the place of these files, so this isn't stopped. The next start tries again.
+                way()
+                assert own.names("-") == held.keys()
+                assert not_deleted(SimpleNamespace(data_dir=tmp_path)) == {
+                    "not_deleted": "Some of the app's own files in indexes couldn't be removed; the app tries again the next time it starts."}
+                continue
+            with pytest.raises(PermissionError):
+                way()
+    finally:
+        place.chmod(0o700)
+    assert {path.name: path.read_bytes() for path in place.iterdir()} == held and own.prints() == noted
+    ways[0]()
+    assert list(place.iterdir()) == [] and not own.names()
 
 
 @pytest.mark.parametrize("folder", ["artifacts", "extractions", "indexes", "rag_training_logs"])
