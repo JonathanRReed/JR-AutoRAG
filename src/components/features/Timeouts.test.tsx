@@ -344,6 +344,17 @@ describe("T06-V1, T06-V2, T06-V6, T06-V14, T07-V1: QualityCockpit timeouts", () 
     onPresetPromoted: () => {},
   };
 
+  test("Optimize shows the exam notice from the other view", async () => {
+    const masking_note = "2 exam questions will reappear when you turn masking off.";
+    autoReply = call => {
+      if (call.path === "/exam") return [200, { masking_note }];
+      if (call.path === "/config/recommendations") return [200, { recommendations: [] }];
+      return [200, []];
+    };
+    await mount(createElement(QualityCockpit, cockpitProps));
+    expect(document.body.textContent).toContain(masking_note);
+  });
+
   test("refresh timeout frees Refresh and SearchOptimizer buttons and shows an alert even when only one GET hangs", async () => {
     autoReply = call => {
       if (call.path === "/experiments") return [200, [experiment]];

@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 
 from ..schemas.config import OCRPolicy, OCRSettings, ProviderConfig, is_local_provider_url
+from .model_inputs import check_view
 from .darkline import read_scan_with_darkline, scan_reader_installed
 from .pdf_pages import (
     RELIABLE_CONFIDENCE,
@@ -339,6 +340,7 @@ class VisionModelOCRProvider(BaseOCRProvider):
         return not _CLOUD_MODEL_RE.search(self._resolved_model() or "")
 
     def read_page(self, image: Any) -> OCRPage:
+        check_view()
         provider = self._provider_config
         model = self._resolved_model()
         if provider is None or not model:
@@ -372,6 +374,7 @@ class VisionModelOCRProvider(BaseOCRProvider):
                 options: dict[str, Any] = {"temperature": 0}
                 if window.send:
                     options["num_ctx"] = window.tokens
+                check_view()
                 response = client.post(f"{base}/api/chat", timeout=remaining, json={
                     "model": model, "stream": False,
                     "messages": [{"role": "user", "content": self.PROMPT,
@@ -379,6 +382,7 @@ class VisionModelOCRProvider(BaseOCRProvider):
                     "options": options,
                 })
             else:
+                check_view()
                 response = client.post(self._resolve_chat_endpoint(base), json={
                     "model": model, "stream": False, "temperature": 0,
                     "messages": [{"role": "user", "content": content}],

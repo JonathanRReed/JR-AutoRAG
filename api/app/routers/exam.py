@@ -82,7 +82,7 @@ def _job(job: Job) -> JobView:
 
 def _question(q: Question, container: ServiceContainer) -> QuestionView:
     hide = container.orchestrator.redact_for_policy
-    titles = {d: doc.title for d in q.documents if (doc := container.document_store.get(d)) is not None}
+    titles = {d: doc.title for d in q.documents if (doc := container.retrieval_engine.searched_documents.get(d)) is not None}
     places = [
         Place(document_id=g.document_id, title=hide(titles.get(g.document_id, "")), quote=hide(g.quote), part=g.part,
               found_by=g.found_by, found=bool(g.spans), start=g.spans[0][0] if g.spans else None,
@@ -94,7 +94,8 @@ def _question(q: Question, container: ServiceContainer) -> QuestionView:
         id=q.id, fact_id=q.fact_id, text=text, style=q.style, answer=answer, answerable=q.answerable, source=q.source,
         split=q.split, status=q.status, reason=q.reason, held_out=q.held_out, document_id=q.origin_document_id or None,
         places=places, created_at=q.created_at,
-        redacted=(text, answer) != (q.text, q.answer) or any(p.quote != g.quote for p, g in zip(places, q.gold, strict=True)),
+        redacted=(text, answer) != (q.text, q.answer) or any(p.quote != g.quote for p, g in zip(places, q.gold, strict=True))
+        or container.retrieval_engine.masks and ("█" in text + answer or any("█" in p.quote for p in places)),
     )
 
 
@@ -111,7 +112,7 @@ def _run(run: dict[str, Any], exam: Exam, container: ServiceContainer) -> RunVie
     """A run with its questions' text put back in. Text is never stored with a run, so a deleted question stays deleted."""
     changed = run.get("changed_questions") or []
     wanted = {c["question_id"] for c in changed}
-    known = {q.id: q for q in exam.store.questions(ids=wanted)}
+    known = {q.id: q for q in exam.questions(ids=wanted)}
     hide = container.orchestrator.redact_for_policy
 
     def text(question_id: str) -> str:
@@ -141,6 +142,7 @@ def overview(exam: Exam = Depends(get_exam)) -> ExamOverview:
 
     last = next((r for r in exam.store.runs() if r["status"] == "finished"), None)
     return ExamOverview(
+        masking_note=exam.masking_note(),
         counts=Counts(
             active=len(active), answerable=sum(q.answerable for q in active),
             unanswerable=sum(not q.answerable for q in active), practice=sum(q.split == "practice" for q in active),

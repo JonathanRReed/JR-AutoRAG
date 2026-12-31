@@ -98,6 +98,7 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
   const requests = useRequestOwner(buildUrl(""), buildHeaders().get("X-API-Key") ?? "");
   const [recommendations, setRecommendations] = useState<QualityRecommendations | null>(null);
   const [experiments, setExperiments] = useState<ExperimentRun[]>([]);
+  const [maskingNote, setMaskingNote] = useState("");
   const [evalRuns, setEvalRuns] = useState<EvalRunSummary[]>([]);
   const [preview, setPreview] = useState<DocumentPreview | null>(null);
   const [selectedDocumentId, setSelectedDocumentId] = useState("");
@@ -130,7 +131,23 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
     [documents, selectedDocumentId],
   );
 
+  const refreshExam = async () => {
+    const operation = requests.start("exam-status", { timeoutMs: FETCH_TIMEOUT_MS });
+    setMaskingNote("");
+    try {
+      const response = await operation.fetch(buildUrl("/exam"), { headers: buildHeaders() });
+      if (!response.ok) return; // The exam is available only to admins.
+      const status = await operation.json<{ masking_note?: string }>(response);
+      if (operation.current() && typeof status.masking_note === "string") setMaskingNote(status.masking_note);
+    } catch {
+      // The other comparisons can still load when the exam is unavailable.
+    } finally {
+      operation.finish();
+    }
+  };
+
   const refresh = async () => {
+    void refreshExam();
     const operation = requests.start("quality-refresh", { timeoutMs: FETCH_TIMEOUT_MS });
     setIsLoading(true);
     setError("");
@@ -389,6 +406,8 @@ export function QualityCockpit({ correction, documents, buildUrl, buildHeaders, 
           {error}
         </div>
       )}
+
+      {maskingNote && <p role="status" className="text-sm text-muted-foreground">{maskingNote}</p>}
 
       <SearchOptimizer comparePipeline={comparePipeline} correction={correction} generate={generate} documents={documents} runs={experiments} busy={isRunningExperiment || isLoading}
         run={examples => void updateRanking({ examples })}

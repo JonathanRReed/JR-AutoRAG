@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 
+from ..core.document_view import names_shown
 from ..core.providers import (
     OllamaCloudProvider,
     OpenRouterProvider,
@@ -14,6 +15,7 @@ from ..core.providers import (
     discover_local_providers,
 )
 from ..schemas.config import LocalProviderInfo
+from ..services import ServiceContainer, get_container
 
 router = APIRouter(prefix="/providers", tags=["providers"])
 
@@ -179,6 +181,7 @@ async def test_openrouter(
     request: OpenRouterTestRequest,
     x_openrouter_key: str | None = Header(default=None, convert_underscores=False),
     authorization: str | None = Header(default=None),
+    container: ServiceContainer = Depends(get_container),
 ) -> OpenRouterTestResponse:
     """Test OpenRouter connection with a simple prompt."""
     import time
@@ -198,7 +201,7 @@ async def test_openrouter(
     start = time.perf_counter()
     try:
         response = await provider.chat(
-            messages=[{"role": "user", "content": request.prompt}],
+            messages=[{"role": "user", "content": names_shown(container, request.prompt)}],
             model=model,
         )
         latency_ms = (time.perf_counter() - start) * 1000

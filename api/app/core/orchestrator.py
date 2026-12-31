@@ -72,11 +72,13 @@ try:
 except ImportError:  # pragma: no cover - optional helper
     find_bridge_spans = None  # type: ignore[assignment]
 
+from .document_view import mask_strings
 from .hierarchy import DocumentTree, HierarchicalRetriever, HierarchyBuilder
 from .hyde import get_hyde_generator
 from .learned_router import LearnedRouter, RouteDecision, RoutingOutcome
 from .local_first import LocalFirstRegistry
 from .memory import ConversationMemory
+from .model_inputs import CHANGED, MaskingChanged, check_view, current_view
 from .passages import table_length
 from .persistence import get_disk_query_cache
 from .pii_detector import (
@@ -1800,6 +1802,7 @@ class Orchestrator:
         # The question and history are registered in full, before anything
         # trims or splits them.
         redactor.register(query, *[turn.get("content") for turn in history or [] if isinstance(turn, dict)])
+        view = getattr(self._retrieval, "view_ended", None)
         read_masked, began = self._reads_masked(), datetime.now(UTC)
         # Read once, together: the revision this request runs under and the key
         # that proves which earlier answers were written under it. Only the
@@ -1811,18 +1814,24 @@ class Orchestrator:
         # Signed with the answer: a proof made under another policy or
         # detector does not verify here, whatever the key.
         proof_settings = f"{screening_revision}|{screening_policy}|{DETECTOR_VERSION}|{LEGACY_FILTER_VERSION}"
+        if read_masked:
+            proof_settings += f"|{self._retrieval.searched_as}"
         answer_indexes = [
             index for index, turn in enumerate(history or [])
             if isinstance(turn, dict) and turn.get("role") == "assistant"
         ]
         history_carried = bool(history)
         history, history_withheld = screen_history(history, history_key, proof_settings)
+        if read_masked:
+            query, history = mask_strings([query, history])
         history_note: dict[str, bool] = {}
         delete_generation = _REQUEST_DELETE_GENERATION.set(self._derived_generation)
         search = QuestionSearch(allow_keyword_fallback)
         search_token = question_search.set(search)
         active_questions.add(id(search))
+        view_token = current_view.set(view)
         try:
+            check_view()
             result = self._not_searched(query, on_token, began, [], conversation_id, redactor) if self._no_words_yet() else await self._answer_screened(
                 query,
                 document_ids=document_ids,
@@ -1841,6 +1850,10 @@ class Orchestrator:
                 history_turns_withheld=len(history_withheld),
                 history_note=history_note,
             )
+            check_view()
+        except MaskingChanged:
+            redactor.end_token_stream(discard=True)
+            result = self._not_searched(query, None, began, [], conversation_id, redactor, notice=CHANGED)
         except Exception as exc:
             # The message can quote the question or a document, and callers
             # send it to the client (the stream's error event) or log it.
@@ -1848,12 +1861,11 @@ class Orchestrator:
             redactor.exception(exc)
             raise
         finally:
+            current_view.reset(view_token)
             active_questions.discard(id(search))
             question_search.reset(search_token)
             _REQUEST_DELETE_GENERATION.reset(delete_generation)
         redactor.end_token_stream()
-        if self._reads_masked() and not read_masked:  # Masking was turned on meanwhile, and this comes from the stored texts.
-            result = self._not_searched(query, None, began, [], conversation_id, redactor)
         result = redactor.result(result)
         if on_token and semantic_evidence.model_path():
             on_token(result["answer"])
@@ -2078,11 +2090,11 @@ class Orchestrator:
 
     def _not_searched(
         self, query: str, on_token: Callable[[str], None] | None, began: datetime, steps: list[PipelineStep],
-        conversation_id: str | None, redactor: _RequestRedactor,
+        conversation_id: str | None, redactor: _RequestRedactor, *, notice: str = "",
     ) -> dict:
         """The reply while the index is made: that nothing was searched, and how far it is."""
         preparing = self._no_words_yet()
-        notice = f"{preparing.notice} Ask again in a moment." if preparing else INDEX_REBUILDING
+        notice = notice or (f"{preparing.notice} Ask again in a moment." if preparing else INDEX_REBUILDING)
         if on_token is not None:
             on_token(notice)
         result = self._result_without_model(

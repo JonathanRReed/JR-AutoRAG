@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
+from ..model_inputs import MaskingChanged
 from ..providers import close_shared_client
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,7 @@ class Job:
     run_id: str | None = None
     _cancelled: threading.Event = field(default_factory=threading.Event)
     _stop: Callable[[], None] | None = None
+    _reason: str = ""
 
     def __post_init__(self) -> None:
         self._deadline = time.monotonic() + self.seconds
@@ -62,7 +64,8 @@ class Job:
         self.stage, self.done, self.total = stage, done, total
         self.check()
 
-    def cancel(self) -> None:
+    def cancel(self, reason: str = "") -> None:
+        self._reason = reason or self._reason
         self._cancelled.set()
         if self._stop is not None:
             self._stop()
@@ -89,9 +92,9 @@ def start(job: Job, work: Callable[[Job], Awaitable[str]], finished: Callable[[]
         try:
             job.message = await task
             job.status = "finished"
-        except (JobStopped, asyncio.CancelledError) as stop:
-            job.status = "cancelled" if job.cancelled else "out_of_time"
-            job.message = str(stop) or "Stopped by you. What was finished is kept."
+        except (JobStopped, asyncio.CancelledError, MaskingChanged) as stop:
+            job.status = "cancelled" if job.cancelled or isinstance(stop, MaskingChanged) else "out_of_time"
+            job.message = job._reason or str(stop) or "Stopped by you. What was finished is kept."
         except Exception as exc:
             job.status = "failed"
             # Library errors can quote document text. Only errors written for the user pass through.

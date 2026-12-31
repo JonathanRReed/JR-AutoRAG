@@ -18,8 +18,10 @@ from ..schemas.experiments import (
     SearchExperiment,
     Trial,
 )
+from .document_view import mask_strings, search_masking
 from .gatherer import Gatherer
 from .hybrid_retrieval import AutoHybridWeights
+from .model_inputs import MaskingChanged, check_view, using_view
 from .paths import data_path
 
 
@@ -135,6 +137,18 @@ async def compare_rankings(
     *,
     dense_enabled: bool,
 ) -> ExperimentRun:
+    engine = getattr(gatherer, "_retrieval", None)
+    with using_view(engine):
+        rules = search_masking(config)
+        if isinstance(getattr(engine, "searched_as", None), str) and rules != engine.searched_as:
+            raise MaskingChanged()
+        return await _rank(experiment, config, revision, gatherer, owner, dense_enabled, bool(rules))
+
+
+async def _rank(
+    experiment: SearchExperiment, config: AppConfig, revision: str, gatherer: Gatherer, owner: str,
+    dense_enabled: bool, masked: bool,
+) -> ExperimentRun:
     started = timestamp()
     active = Ranking.model_validate(config.retrieval.model_dump())
     candidates = [active]
@@ -155,14 +169,16 @@ async def compare_rankings(
         for case in experiment.examples:
             if case.validation != validation:
                 continue
+            check_view()
+            question = mask_strings(case.question) if masked else case.question
             # Apply the same query-dependent adjustment used after promotion.
             dense, sparse = AutoHybridWeights.compute_weights(
-                case.question,
+                question,
                 trial.ranking.dense_weight,
                 trial.ranking.sparse_weight,
             )
             bundle = await gatherer.gather(
-                case.question,
+                question,
                 top_k=5,
                 routing_params={
                     "fusion_mode": trial.ranking.fusion_mode,

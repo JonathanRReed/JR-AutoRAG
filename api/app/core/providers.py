@@ -27,6 +27,7 @@ from ..schemas.config import (
     is_local_provider_url,
     is_public_provider_url,
 )
+from .model_inputs import check_view
 from .ollama_context import Window, fit_messages, model_window
 from .secrets_vault import get_secrets_vault
 
@@ -77,6 +78,7 @@ class _PooledAsyncClient(httpx.AsyncClient):
         timeout: Any = httpx.USE_CLIENT_DEFAULT,
         **kwargs: Any,
     ) -> httpx.Request:
+        check_view()
         overrides = _client_overrides.get()
         if overrides is not None:
             ctx_timeout, ctx_headers = overrides

@@ -147,6 +147,7 @@ Whether the server sends original PDF pages is controlled by **Show original pag
 - Setting `AUTORAG_PII_REDACT=true` on the server always blocks original pages, even when the setting is on.
 - Personal details are not hidden on original page images. Turning the setting off refuses `/documents/{id}/page` and `/documents/{id}/page-search` right away without deleting stored PDFs; text citations remain available.
 - The Library follows the same setting. While text redaction is on and original pages are off, personal data in the documents' texts, titles and previews is masked, and search and answers work on the masked text. A changed setting holds at once, and the search index is made again in the background.
+- With masking on, models get the same masked text as search. File readers run on this computer, and the app sends no scans to a vision model while masking is on.
 - When the search index has to be made again, the app opens at once and shows how many documents are ready.
 
 With page access permitted, choose **Show original PDF page** on a citation. Highlighting requires Poppler and a unique whole-word match on one page of an unencrypted PDF of up to 100 pages. Open a PDF in Library to search its pages in groups of 12. The reader returns up to three matches. Page search uses extracted text and optionally CLIP. A visual match alone does not verify an answer.

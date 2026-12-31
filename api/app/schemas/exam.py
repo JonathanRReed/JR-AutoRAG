@@ -117,6 +117,7 @@ class SealedState(BaseModel):
 
 
 class ExamOverview(BaseModel):
+    masking_note: str
     counts: Counts
     sealed: SealedState
     unfinished: str = Field(

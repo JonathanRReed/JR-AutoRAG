@@ -48,8 +48,12 @@ from .document_parser import (
     parser_result_from_text,
     parser_result_to_metadata,
 )
+from .document_view import FACTS_BEGIN as _LANGEXTRACT_SYNTHETIC_BEGIN
+from .document_view import FACTS_END as _LANGEXTRACT_SYNTHETIC_END
+from .document_view import FACTS_RULES, FACTS_START, masked_fields, search_masking, shown
 from .langextract_enricher import LangExtractEnricher
 from .local_first import LocalFirstRegistry
+from .model_inputs import using_view
 from .markdown_text import is_markdown_upload, strip_markdown, uses_hash_headings
 from .ocr import OCRRouter, PAGE_TIMEOUT_SECONDS, _count_pages, active_pdf_session, pdf_read_session
 from .places import Places, moved_spans, spans_in_order, spans_of_items, to_metadata
@@ -79,6 +83,7 @@ from .pdf_pages import (
     text_score,
     tidy_text_layers,
 )
+from .pii_detector import masking_rules
 from .prompt_guard import ThreatLevel
 from .retrieval import RetrievalEngine
 from .source_screening import (
@@ -128,8 +133,6 @@ NOT_SPLIT = "Couldn't be split into passages: "
 SEARCHABLE = "searchable"  # The processing status between "processing" and "ready": keywords find the document already.
 # The search model reads new documents here, after they went into the index. Meanwhile others can go in.
 _READING_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autorag-reading")
-_LANGEXTRACT_SYNTHETIC_BEGIN = "[[LANGEXTRACT_SYNTHETIC_FACTS_BEGIN]]"
-_LANGEXTRACT_SYNTHETIC_END = "[[LANGEXTRACT_SYNTHETIC_FACTS_END]]"
 _BINARY_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _OFFICE_WEB_EXTRACTION_METHODS = frozenset({
     "xlsx_native",
@@ -328,13 +331,15 @@ class IngestPipeline:
         # not sent to the LangExtract model.
         directive_scan, assistant_directed = screening.scan, screening.held
 
-        langextract_result = self._run_langextract(
-            enabled=with_model,
-            text=sanitized_text,
-            profile_override=langextract_profile_override,
-            prompt_override=langextract_prompt_override,
-            skip_reason=REASON_ASSISTANT_DIRECTED if assistant_directed else None,
-        )
+        with using_view(self._retrieval, needed=False):
+            langextract_result = self._run_langextract(
+                enabled=with_model,
+                document=Document("", title, sanitized_text, meta),
+                places=to_metadata(_places, _page_labels) if _places is not None and sanitized_text == text else {},
+                profile_override=langextract_profile_override,
+                prompt_override=langextract_prompt_override,
+                skip_reason=REASON_ASSISTANT_DIRECTED if assistant_directed else None,
+            )
         if langextract_result.get("status") == "skipped":
             meta[LANGEXTRACT_SKIPPED_KEY] = str(langextract_result.get("skip_reason", ""))
         augmented_text = self._append_langextract_sections(sanitized_text, langextract_result.get("synthetic_sections", []))
@@ -348,6 +353,12 @@ class IngestPipeline:
         cut_tables: list[tuple[int, int, int]] = []
         stored_text = repeat_table_heads(
             augmented_text, table_length(target), continuations=continuations, cut_tables=cut_tables)
+        if augmented_text != sanitized_text:
+            start = len(sanitized_text.rstrip()) + 2
+            shift = max((added for _, end, added in cut_tables if end <= start), default=0)
+            meta[FACTS_START] = str(start + shift)
+        elif langextract_result.get("status") == "ok":
+            meta[FACTS_START] = str(len(stored_text))  # Extraction ran, but added no text.
         if _places is not None and sanitized_text == text:  # A filtered phrase moves everything after it.
             meta.update(to_metadata(_places._replace(spans=moved_spans(_places.spans, cut_tables)), _page_labels))
         meta.pop("table_continuations", None)
@@ -757,7 +768,8 @@ class IngestPipeline:
 
     def _run_langextract(
         self,
-        text: str,
+        document: Document,
+        places: dict[str, str],
         profile_override: str | None,
         prompt_override: str | None,
         skip_reason: str | None = None,
@@ -821,7 +833,14 @@ class IngestPipeline:
         max_chars = int(getattr(cfg.retrieval, "langextract_max_chars", 12000))
         max_facts = int(getattr(cfg.retrieval, "langextract_max_synthetic_facts", 200))
 
-        return self._langextract.extract(
+        text = document.text
+        masked = bool(search_masking(cfg))
+        if masked:
+            source = Document("", document.title, text, {**document.metadata, **places})
+            text = shown(self, source, True).text
+            if prompt_override:
+                prompt_override, = masked_fields(source, prompt_override)
+        result = self._langextract.extract(
             text=text,
             provider=cfg.provider,
             profile=profile,
@@ -831,6 +850,9 @@ class IngestPipeline:
             max_chars=max_chars,
             max_synthetic_facts=max_facts,
         )
+        if masked and result.get("synthetic_sections"):
+            document.metadata[FACTS_RULES] = masking_rules()
+        return result
 
     def _append_langextract_sections(self, text: str, sections: list[str]) -> str:
         if not sections:
@@ -958,6 +980,9 @@ class IngestPipeline:
         # Keys the server writes (trust, detector results, processing state)
         # cannot be set by the client.
         meta = strip_server_owned_metadata(metadata)
+        meta.pop(FACTS_RULES, None)
+        meta.pop(FACTS_START, None)
+        meta.pop("langextract_status", None)
         meta.setdefault("uploaded_at", datetime.now(UTC).isoformat())
         return meta
 
@@ -1102,19 +1127,20 @@ class IngestPipeline:
         ocr_policy = self._resolve_ocr_policy(metadata)
         if ocr_policy != OCRPolicy.OFF and self._policy_registry is not None:
             self._policy_registry.ensure_runtime_allowed("ocr")
-        ocr_settings = self._read_ocr_settings(metadata)
-        router = OCRRouter(
-            ocr_settings,
-            provider_config=self._read_provider_config(),
-            vision_model=self._read_vision_model(),
-            vision_max_pages=self._read_vision_max_pages(),
-        )
-        with pdf_read_session(content):
-            mixed_darkline: dict[int, tuple[str, str]] = {}
-            pages = self._extract_pdf_pages(content, ocr_settings=ocr_settings, mixed_darkline=mixed_darkline)
-            pages = router.read(content, pages)
-            if mixed_darkline:
-                self._apply_mixed_darkline_pages(pages, mixed_darkline)
+        with using_view(self._retrieval, needed=False):
+            ocr_settings = self._read_ocr_settings(metadata)
+            router = OCRRouter(
+                ocr_settings,
+                provider_config=self._read_provider_config(),
+                vision_model=self._read_vision_model(),
+                vision_max_pages=self._read_vision_max_pages(),
+            )
+            with pdf_read_session(content):
+                mixed_darkline: dict[int, tuple[str, str]] = {}
+                pages = self._extract_pdf_pages(content, ocr_settings=ocr_settings, mixed_darkline=mixed_darkline)
+                pages = router.read(content, pages)
+                if mixed_darkline:
+                    self._apply_mixed_darkline_pages(pages, mixed_darkline)
         tidy_text_layers(pages)
         edge_list = set_edges_apart(pages)
         if pdf_pages is not None:
@@ -1408,7 +1434,8 @@ class IngestPipeline:
 
     def _read_provider_config(self) -> ProviderConfig | None:
         cfg = self._read_config()
-        if cfg is None:
+        # A whole page cannot be masked before it has been read.
+        if cfg is None or search_masking(cfg):
             return None
         return cfg.provider
 

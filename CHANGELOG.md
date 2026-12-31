@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+With masking on, models get the same masked text as search. Optimize shows how many exam questions you saved with the other masking setting.
+
 ### Faster answers by default
 
 The app searches your documents without asking the model whether to search. It skips greetings, questions about the assistant and simple arithmetic. It asks Ollama to skip thinking when it plans the search and checks the passages. The model can still think when it writes the answer.

@@ -26,6 +26,11 @@ from .places import PAGE_LABELS_KEY, PLACES_KEY
 
 logger = logging.getLogger(__name__)
 
+FACTS_BEGIN = "[[LANGEXTRACT_SYNTHETIC_FACTS_BEGIN]]"
+FACTS_END = "[[LANGEXTRACT_SYNTHETIC_FACTS_END]]"
+FACTS_RULES = "langextract_masking"
+FACTS_START = "langextract_start"
+
 _PREVIEW_KEY = "parser_preview_json"
 _HEADINGS_KEY = "parser_headings_json"
 _JSON_KEYS = (PLACES_KEY, PAGE_LABELS_KEY, _HEADINGS_KEY)
@@ -48,7 +53,7 @@ def search_masking(config: Any) -> str:
     """The rules that search has to mask by under these settings, or nothing where the document view masks nothing."""
     redaction = pii_redaction_state(bool(config.data_policy.pii_redaction_required))
     pages = original_pages_state(config.data_policy.show_original_pages, pii_env_enabled=redaction.env_enabled)
-    return masking_rules() if redaction.active and not pages.allowed else ""
+    return f"{masking_rules()} facts-2" if redaction.active and not pages.allowed else ""
 
 
 def may_verify(request: Any) -> bool:
@@ -141,6 +146,12 @@ def texts_of(document: Document) -> list[str]:
     return _to_mask(_whole(document))
 
 
+def masked_fields(document: Document | None, *fields: str) -> list[str]:
+    """Mask a question or instructions with the same context as the document."""
+    context = texts_of(document) if document else []
+    return mask_texts(*context, *fields, stored=True)[len(context):]
+
+
 def _masked(document: Document, places: Masks | None = None) -> tuple[Document, Masks]:
     """The masked document, and where its masks are. With ``places`` from an earlier time nothing is searched."""
     whole = _whole(document)
@@ -148,6 +159,18 @@ def _masked(document: Document, places: Masks | None = None) -> tuple[Document, 
     masked = mask_texts(*texts, stored=True) if places is None else _masked_at(texts, places)
     title, text, names, values = _with_masks(whole, masked)
     metadata = {name: value if isinstance(value, str) else json.dumps(value, separators=(",", ":")) for name, value in zip(names, values, strict=True)}
+    # Keep positions, but leave out added facts unless they came from this view.
+    if document.metadata.get("langextract_status") == "ok" and document.metadata.get(FACTS_RULES) != masking_rules():
+        # Older extractions have counts but no offset. The app appended its block after all the original text.
+        offset = document.metadata.get(FACTS_START, "")
+        if offset.isdecimal() and len(offset) <= 12:
+            start = int(offset)
+        elif any(document.metadata.get(f"langextract_{kind}_count", "0") != "0" for kind in ("entities", "relations", "claims", "warnings")):
+            start = text.rfind(FACTS_BEGIN)
+        else:
+            start = -1
+        if start >= 0 and text.startswith(FACTS_BEGIN, start) and text.rstrip().endswith(FACTS_END):
+            text = text[:start] + " " * (len(text) - start)
     return Document(id=document.id, title=title, text=text, metadata=metadata), _places_of(texts, masked) if places is None else places
 
 
