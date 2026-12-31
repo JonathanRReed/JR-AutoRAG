@@ -233,6 +233,11 @@ class APIKeyAuth:
         ]
 
 
+def key_id(key: str) -> str:
+    """The name a key's documents and requests are kept under. It comes from the key, so a new key is someone else."""
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
 _auth_instance: APIKeyAuth | None = None
 
 
@@ -248,4 +253,5 @@ __all__ = [
     "APIKey",
     "APIKeyAuth",
     "get_auth",
+    "key_id",
 ]
