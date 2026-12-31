@@ -2162,3 +2162,20 @@ def test_file_names_are_single_line_and_hash_lines_do_not_become_headings(tmp_pa
 
 
 
+
+
+def test_word_captions_stay_with_their_tables():
+    import docx
+
+    doc = docx.Document()
+    for caption in ("Fees (in thousands)", "Sales (in millions)"):
+        doc.add_paragraph(caption)
+        table = doc.add_table(rows=1, cols=2)
+        table.cell(0, 0).text = "North"
+        table.cell(0, 1).text = "374"
+    doc.add_paragraph("End of report")
+    buf = io.BytesIO()
+    doc.save(buf)
+    assert office_text.extract_docx_text(buf.getvalue(), docx).splitlines() == [
+        "Fees (in thousands)", "North | 374", "Sales (in millions)", "North | 374", "End of report",
+    ]
