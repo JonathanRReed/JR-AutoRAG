@@ -73,6 +73,8 @@ class Door:
         else:
             self._server = await asyncio.start_server(self._talk, "127.0.0.1", 0, limit=_LONGEST_REQUEST)
             self._meeting.publish_port(self._server.sockets[0].getsockname()[1], self._token)
+        # Reserving the folder can precede the first chance to answer by the entire startup time.
+        self._used = time.monotonic()
 
     def _take_no_more(self) -> None:
         self.stopping.set()
@@ -97,6 +99,7 @@ class Door:
         """Seconds since the last answer, or 0 while there is something to do."""
         if self._working or self._layer is None or self._layer.busy:
             self._used = time.monotonic()
+            return 0.0
         return time.monotonic() - self._used
 
     async def _talk(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
