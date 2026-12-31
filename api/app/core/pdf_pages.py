@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from .page_edges import EdgeFinder, EdgeLine
+from .pdf_columns import column_edits
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +87,7 @@ class PdfPage:
     as_read: str = ""  # The text with those lines, when they were taken out of it.
     label: str = ""  # The number the file itself gives the page, such as "xii", when that is not its place in the file.
     field_answers: tuple[str, ...] = ()
+    tables: list[tuple[str, str]] = field(default_factory=list)
 
     def keeps_answers(self, other: str) -> bool:
         """The same number may also occur in an order ID or date elsewhere on the page."""
@@ -170,6 +172,11 @@ def look_at_pages(reader: Any) -> list[PdfPage]:
         except Exception:
             logger.info("The text layer of PDF page %d could not be read", number, exc_info=True)
             page.failed = True
+        if not page.failed and not is_garbled(page.text):
+            try:
+                page.tables = column_edits(finder, page.text)
+            except Exception:
+                logger.debug("No table positions for PDF page %d", number, exc_info=True)
         readable = readable_characters(page.text)
         if readable < FULL_PAGE_CHARACTERS:
             drawing = _what_is_drawn(source)

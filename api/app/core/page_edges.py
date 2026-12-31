@@ -107,6 +107,10 @@ class EdgeFinder:
         self.pieces: list[tuple[float, float, float, str]] = []
         self.inside: list[_Matrix | None] = []  # The drawings (forms) we are in, and where each stands on the page.
         self.unsure = False
+        self.sideways: set[int] = set()
+        self.uncertain_ink = False
+        self._white = False
+        self._fills: list[bool] = []
         try:
             box = page.cropbox
             self.bottom, self.height = float(box.bottom), float(box.height)
@@ -124,6 +128,21 @@ class EdgeFinder:
             return self.page.extract_text() or ""
 
     def _before(self, operator: Any, operands: Any, cm: Any, _tm: Any) -> None:
+        # The text visitor also sees invisible text. Check paint at the drawing
+        # operation, before a later colour change or restore flushes the run.
+        if len(self._fills) >= _MOST_PIECES:
+            self.uncertain_ink = True
+        elif operator == b"q":
+            self._fills.append(self._white)
+        elif operator == b"Q" and self._fills:
+            self._white = self._fills.pop()
+        elif operator in (b"g", b"rg", b"k", b"sc", b"scn"):
+            white = 0 if len(operands) == 4 else 1
+            self._white = all(value == white for value in operands)
+        elif operator == b"Tr" and operands and operands[0] in (3, 7):
+            self.uncertain_ink = True
+        elif self._white and operator in (b"Tj", b"TJ", b"'", b'"'):
+            self.uncertain_ink = True
         if operator != b"Do":
             return
         # pypdf gives the places in a form as the form counts them, from its own corner.
@@ -150,6 +169,8 @@ class EdgeFinder:
                 self.unsure = True
                 return
             place = _times(place, self.inside[-1])
+        if place[1] or place[2] or place[0] <= 0 or place[3] <= 0:
+            self.sideways.add(len(self.pieces))
         self.pieces.append((float(place[5]), float(place[4]), float(abs(place[3]) * size) or abs(float(size)), text))
 
     def lines(self) -> list[EdgeLine]:

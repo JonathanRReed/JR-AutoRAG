@@ -82,7 +82,7 @@ from .pdf_pages import (
     text_score,
     tidy_text_layers,
 )
-from .pii_detector import masking_rules
+from .pii_detector import mask_texts, masking_rules
 from .prompt_guard import ThreatLevel
 from .retrieval import RetrievalEngine
 from .source_screening import (
@@ -1066,7 +1066,7 @@ class IngestPipeline:
                 ocr_policy=self._resolve_ocr_policy(metadata).value,
             )
         if ext == ".pdf":
-            return self._extract_pdf_with_routing(content, metadata, pdf_pages)
+            return self._extract_pdf_with_routing(content, metadata, pdf_pages, also_screen)
         if ext == ".docx":
             text = self._extract_docx_text(content, also_screen)
             if text.strip():
@@ -1130,6 +1130,7 @@ class IngestPipeline:
         content: bytes,
         metadata: dict[str, str] | None = None,
         pdf_pages: list[PdfPage] | None = None,
+        also_screen: list[str] | None = None,
     ) -> tuple[str, dict[str, str]]:
         ocr_policy = self._resolve_ocr_policy(metadata)
         if ocr_policy != OCRPolicy.OFF and self._policy_registry is not None:
@@ -1153,11 +1154,31 @@ class IngestPipeline:
         if pdf_pages is not None:
             pdf_pages.extend(pages)
 
-        if any({"darkline", "darkline-scan"}.intersection(page.engine.split(",")) for page in pages):
-            text = "\n\n".join(page.text for page in pages if page.text)
-        else:
-            text = "\n".join(page.text for page in pages)
-        text = "\n\n".join(part for part in (text, edge_list) if part)
+        darkline = any({"darkline", "darkline-scan"}.intersection(page.engine.split(",")) for page in pages)
+
+        def joined() -> str:
+            body = ("\n\n" if darkline else "\n").join(p.text for p in pages if p.text or not darkline)
+            return "\n\n".join(part for part in (body, edge_list) if part)
+
+        text = joined()
+        if any(p.engine == "pypdf" and p.state == "text" and p.tables for p in pages):
+            # A value can be recognised by its context elsewhere in the document.
+            masked, = mask_texts(text, stored=True)
+            at = 0
+            for page in pages:
+                if not page.text:
+                    continue
+                start = text.index(page.text, at)
+                at = start + len(page.text)
+                if page.engine != "pypdf" or page.state != "text" or masked[start:at] != page.text:
+                    continue
+                for original, table in page.tables:
+                    if page.text.count(original) == 1:
+                        page.text = page.text.replace(original, table, 1)
+            updated = joined()
+            if updated != text and also_screen is not None:
+                also_screen.append(text)
+            text = updated
         engines = list(
             dict.fromkeys(
                 eng

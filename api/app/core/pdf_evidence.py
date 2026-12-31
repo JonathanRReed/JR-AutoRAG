@@ -114,6 +114,30 @@ def _find_words(quote: _Line, page: _Line, budget: list[int]) -> list[tuple[int,
     return found
 
 
+def _printed_row(quote: str, pages: list) -> tuple[int, list[tuple[int, int]]] | None:
+    """Poppler can list words down each column. Accept only one entire line with exactly the quoted words."""
+    if "\n" in quote or quote.count(" | ") < 2:
+        return None
+    wanted = quote.replace("|", " ").split()
+    if len(wanted) < 3:
+        return None
+    found = None
+    for number, (_, words, line) in enumerate(pages):
+        rows: dict[tuple[str, float], list[tuple[float, str, tuple[int, int]]]] = {}
+        for word, span in zip(words, line.places, strict=True):
+            item = (float(word.attrib["xMin"]), "".join(word.itertext()), span)
+            # Bold and regular type can share a bottom edge but differ in height.
+            for edge in ("yMin", "yMax"):
+                rows.setdefault((edge, float(word.attrib[edge])), []).append(item)
+        for row in rows.values():
+            if len(row) == len(wanted) and [item[1] for item in sorted(row)] == wanted:
+                candidate = number, [item[2] for item in row]
+                if found and found != candidate:
+                    raise PDFEvidenceUnavailable("Citation has no unique printed row")
+                found = candidate
+    return found
+
+
 def render_pdf_evidence(content: bytes, text: str, start: int, end: int, added: Iterable[AddedLines] = ()) -> dict:
     if not (0 <= start < end <= len(text)) or end - start > 4000:
         raise PDFEvidenceUnavailable("Citation range is invalid or too large")
@@ -165,6 +189,14 @@ def render_pdf_evidence(content: bytes, text: str, start: int, end: int, added: 
                     marked.setdefault(matches[0][0], []).append(matches[0][1])
                     if quote is whole:
                         break
+            # One copy can be in reading order and another printed column by column.
+            if len(quotes) == 1 and (row := _printed_row(quotes[0], pages)):
+                number, spans = row
+                if matches:
+                    if matches != [(number, (spans[0][0], spans[-1][1]))]:
+                        raise PDFEvidenceUnavailable("Citation has no unique printed row")
+                else:
+                    marked[number] = spans
             # A row such as "Total 0" may stand on many pages. The rest of its passage can still show where it is.
             def size_on(number: int) -> int:
                 return sum(end - start for start, end in marked[number])
