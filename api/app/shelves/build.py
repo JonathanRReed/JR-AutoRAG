@@ -442,7 +442,7 @@ class Builder:
             if not same:
                 counts["changed"] += 1
                 self._changed.add(number)
-            elif reread_office and type_of(one.path) in {"docx", "pptx", "doc", "ppt"}:
+            elif reread_office and type_of(one.path) in {"docx", "xlsx", "pptx", "doc", "xls", "ppt"}:
                 office_files += 1
                 counts["reread"] += 1
             elif state in (WAITING, PART) or again or mark != self._release_of(one_id) and (mark or state == WITHHELD):
@@ -453,8 +453,7 @@ class Builder:
                     continue
             jobs.append(self._job(one, one_id, number, first=self._as_you_go and state == WAITING))
         if reread_office:
-            self._say(f"Reading {office_files} Word and PowerPoint files again." if office_files != 1
-                      else "Reading 1 Word or PowerPoint file again.")
+            self._say(f"Reading {office_files} Office files again." if office_files != 1 else "Reading 1 Office file again.")
         out_of_reach = {self._folder(folder)[-1] for folder in closed}
         for number, *_ in known.values():
             if out_of_reach and out_of_reach & set(self._seen.file(number)["above"]):

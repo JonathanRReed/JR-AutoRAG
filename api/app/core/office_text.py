@@ -33,6 +33,7 @@ from html import unescape
 from html.parser import HTMLParser
 from typing import Any, NamedTuple
 
+from . import xlsx_formats
 from .archive_safety import XLSX_NOT_KEPT, UnsafeArchiveError, normalize_archive_member_name, validate_docx_archive, validate_pptx_archive, validate_xlsx_archive
 
 MAX_CELL_CHARS = 32_767
@@ -40,10 +41,10 @@ MAX_DOCUMENT_CHARS = 5_000_000
 BUDGET_EXCEEDED_NOTE = "The file is longer than the reader's limit; the rest was not read"
 MAX_READ_NOTES, MAX_NOTE_CHARS, MAX_NOTE_NAME_CHARS = 50, 200, 80
 MAX_XLSX_ROWS_PER_SHEET, MAX_XLSX_COLS_PER_ROW, MAX_XLSX_TOTAL_CELLS = 10_000, 200, 100_000
+MAX_XLSX_MERGE_BYTES, MAX_XLSX_MERGES, MAX_XLSX_MERGED_CELLS = 256 * 1024, 4096, 20_000
 # Empty cells cost time too. A full row of 16,384 cells has about 50,000 elements.
 MAX_XLSX_ELEMENTS, MAX_XLSX_ROW_ELEMENTS = 4_000_000, 200_000
 MAX_XLSX_NAMES = 10_000  # Different elements and attributes in one sheet. 32 real sheets had at most 68 attributes.
-MAX_XLSX_FORMAT_CHARS = 255  # As in Excel. Looking for a date in one takes time with the square of the length.
 MAX_PPTX_SLIDES, MAX_PPTX_GROUP_DEPTH = 500, 128
 MAX_EML_NESTING_DEPTH, MAX_EML_BYTES, MAX_EML_PARTS = 32, 20 * 1024 * 1024, 2000
 # Python's header reader takes time with the square of the length, and much memory. The more work
@@ -356,17 +357,19 @@ def _xlsx_shared_strings(stream: Any, budget: TextBudget) -> list[str]:
     return strings
 
 
-def _xlsx_date_styles(raw: bytes) -> tuple[set[int], set[int]]:
-    """Which cell styles show a number as a date, and which as a length of time."""
-    from openpyxl.styles.numbers import BUILTIN_FORMATS, is_date_format, is_timedelta_format
+class _SheetStream:
+    """Read all the rows, then just the start of the sheet settings."""
 
-    root = ET.fromstring(raw)
-    formats: dict[int, str | None] = dict(BUILTIN_FORMATS)
-    formats.update((int(fmt.get("numFmtId", "")), (fmt.get("formatCode") or "")[:MAX_XLSX_FORMAT_CHARS]) for fmt in root.iterfind("{*}numFmts/{*}numFmt"))
-    dates = {key for key, code in formats.items() if is_date_format(code)}
-    lengths = {key for key, code in formats.items() if is_timedelta_format(code)}
-    styles = [int(xf.get("numFmtId") or 0) for xf in root.iterfind("{*}cellXfs/{*}xf")]
-    return {i for i, key in enumerate(styles) if key in dates}, {i for i, key in enumerate(styles) if key in lengths}
+    def __init__(self, stream: Any) -> None:
+        self.stream = stream
+        self.left: int | None = None
+
+    def read(self, size: int) -> bytes:
+        if self.left is None:
+            return self.stream.read(size)
+        chunk = self.stream.read(min(size, self.left))
+        self.left -= len(chunk)
+        return chunk
 
 
 class _XlsxSheets:
@@ -376,9 +379,13 @@ class _XlsxSheets:
     between them, so one cell far to the right costs no more than one next to it.
     """
 
-    def __init__(self, strings: list[str], styles: tuple[set[int], set[int]], epoch: datetime.datetime) -> None:
-        self.strings, (self.dates, self.lengths), self.epoch = strings, styles, epoch
+    def __init__(self, strings: list[str], styles: xlsx_formats.Styles, epoch: datetime.datetime) -> None:
+        self.strings, self.styles, self.epoch = strings, styles, epoch
         self.elements = 0
+        self.hidden: set[str] = set()
+        self.merges: list[str] = []
+        self.merge_left = MAX_XLSX_MERGED_CELLS
+        self.incomplete = False
 
     @property
     def spent(self) -> bool:
@@ -386,10 +393,15 @@ class _XlsxSheets:
 
     def rows(self, stream: Any) -> Iterator[tuple[int, Any]]:
         """Yield each row's number and element. A row is gone once the next one is asked for."""
+        self.hidden.clear()
+        self.merges.clear()
+        self.incomplete = False
         data = None
         number = held = depth = 0
         names: set[str] = set()
-        for event, elem in ET.iterparse(stream, events=("start", "end")):
+        source = _SheetStream(stream)
+        events = ET.iterparse(source, events=("start", "end"))
+        for event, elem in events:
             if event == "start":
                 # Every different name is kept until the sheet is read, so a long one counts for more.
                 names.add(elem.tag)
@@ -404,13 +416,19 @@ class _XlsxSheets:
                     depth += 1
                 elif _xml_local_name(elem.tag) == "sheetData":
                     data = elem
+                elif _xml_local_name(elem.tag) == "col" and elem.get("hidden", "").lower() in {"1", "true", "on"}:
+                    self.hidden.add("columns")
             elif elem is data:
-                return  # What follows the cells is not text, and some of it is costly to read.
+                source.left = MAX_XLSX_MERGE_BYTES
+                self._merge_ranges(events)
+                return
             elif data is not None:
                 depth -= 1
                 if depth:
                     continue  # Only what stands directly in the sheet can be let go of.
                 if _xml_local_name(elem.tag) == "row":
+                    if elem.get("hidden", "").lower() in {"1", "true", "on"}:
+                        self.hidden.add("rows")
                     stated = elem.get("r")
                     number = int(float(stated)) if stated else number + 1
                     yield number, elem
@@ -418,6 +436,92 @@ class _XlsxSheets:
                 held = 0
                 if self.spent:
                     return
+
+    def _merge_ranges(self, events: Iterator[tuple[str, Any]]) -> None:
+        """The optional list of merged ranges follows sheetData in the same stream."""
+        inside = False
+        try:
+            for index, (event, elem) in enumerate(events):
+                if index >= 2 * MAX_XLSX_NAMES:
+                    break
+                tag = _xml_local_name(elem.tag)
+                if tag == "mergeCells":
+                    if event == "end":
+                        return
+                    inside = True
+                elif inside and event == "start" and tag == "mergeCell":
+                    if len(self.merges) >= MAX_XLSX_MERGES:
+                        break
+                    self.merges.append(elem.get("ref", ""))
+        except ET.ParseError:
+            pass  # The sheet settings can end before the XML does.
+        self.incomplete = inside
+
+    def fill(self, rows: list[tuple[int, list[str]]], total: int, room: int) -> int:
+        """Repeat labels in empty cells, reserving space for every value already read."""
+        from openpyxl.utils.cell import range_boundaries
+
+        by_row = dict(rows)
+        extra: dict[int, list[str]] = {}
+        ranges = []
+        # A label coming down from another row counts as a neighbour, whichever range is listed first.
+        down: dict[int, set[int]] = {}
+        remaining = self.merge_left
+        for ref in self.merges:
+            if len(ref) > 32:
+                continue
+            try:
+                left, top, right, bottom = range_boundaries(ref)
+            except ValueError:
+                continue
+            if not (left and top and right and bottom and top <= bottom and left <= right):
+                continue
+            anchor = by_row.get(top)
+            if not anchor or left > len(anchor) or not (label := anchor[left - 1]):
+                continue
+            right, bottom = min(right, MAX_XLSX_COLS_PER_ROW), min(bottom, MAX_XLSX_ROWS_PER_SHEET)
+            if bottom - top > remaining:
+                self.incomplete = True
+                continue
+            remaining -= bottom - top
+            for n in range(top + 1, bottom + 1):
+                down.setdefault(n, set()).add(left)
+            ranges.append((left, top, right, bottom, label))
+
+        for left, top, right, bottom, label in ranges:
+            beside = set()
+            for n in range(top, bottom + 1):
+                row = by_row.get(n, [])
+                if any(row[:left - 1]) or any(row[right:]) or any(c < left or c > right for c in down.get(n, ())):
+                    beside.add(n)
+            if not beside:
+                continue  # One title or section name, even if it spans several rows.
+            positions = ((n, col) for n in range(top, bottom + 1) for col in range(left - 1, right if n in beside else left))
+            next(positions, None)  # Skip the label itself.
+            for n, col in positions:
+                if self.merge_left <= 0:
+                    self.incomplete = True
+                    break
+                self.merge_left -= 1
+                cells = by_row.get(n, [])
+                if col < len(cells) and cells[col]:
+                    continue
+                # A new row starts with a newline instead of a column separator.
+                cost = len(label) + 3 * max(0, col + 1 - len(cells)) - (0 if cells else 2)
+                if total >= MAX_XLSX_TOTAL_CELLS or cost > room:
+                    self.incomplete = True
+                    break
+                if not cells:
+                    extra[n] = by_row[n] = cells
+                if col >= len(cells):
+                    cells.extend([""] * (col + 1 - len(cells)))
+                cells[col] = label
+                room -= cost
+                total += 1
+        if extra:
+            rows.extend(extra.items())
+            rows.sort(key=lambda row: row[0])
+        return total
 
     def cells(self, row: Any) -> Iterator[tuple[int, Any, bool]]:
         """Yield each cell's column, value, and whether it is a formula whose value was not saved."""
@@ -441,11 +545,17 @@ class _XlsxSheets:
                 elif local == "f":
                     formula = True
             value = self._value(cell, kind, raw) if kind != "inlineStr" else _xlsx_text(inline) if inline is not None else None
+            if kind != "n" and value is not None and (parts := self.styles.get(int(cell.get("s") or 0))):
+                if kind in ("inlineStr", "s", "str") and len(parts) == 4:
+                    if parts[3].hidden:
+                        self.hidden.add("cells")
+                    elif parts[3].prefix or parts[3].suffix:
+                        value = parts[3].prefix + value + parts[3].suffix
+                elif all(part.hidden for part in parts[:3]):
+                    self.hidden.add("cells")
             yield column, value, formula and raw is None
 
     def _value(self, cell: Any, kind: str, raw: str | None) -> Any:
-        from openpyxl.utils.datetime import from_excel, from_ISO8601
-
         if raw is None:
             return None
         if kind == "s":
@@ -453,15 +563,17 @@ class _XlsxSheets:
         if kind == "b":
             return bool(int(raw))
         if kind == "d":
+            from openpyxl.utils.datetime import from_ISO8601
+
             return from_ISO8601(raw)
         if kind != "n":
             return raw
-        number = float(raw) if any(mark in raw for mark in ".eE") else int(raw)
-        if (style := int(cell.get("s") or 0)) in self.dates:
-            try:
-                return from_excel(number, self.epoch, timedelta=style in self.lengths)
-            except (OverflowError, ValueError):
-                return "#VALUE!"
+        number = float(raw) if "." in raw or "e" in raw or "E" in raw else int(raw)
+        if parts := self.styles.get(int(cell.get("s") or 0)):
+            part = xlsx_formats.section(parts, number)
+            if part.hidden:
+                self.hidden.add("cells")
+            return xlsx_formats.display(part, number, self.epoch)
         return number
 
 
@@ -717,15 +829,15 @@ def _read_xlsx(zf: zipfile.ZipFile, places: list[tuple[int | str, str]] | None =
     sections: list[str] = []
     notes: list[str] = []
     strings: list[str] = []
-    styles: tuple[set[int], set[int]] = (set(), set())
+    styles: xlsx_formats.Styles = {}
     if (info := _book_part("/sharedstrings", "xl/sharedStrings.xml")) is not None:
         with zf.open(info) as stream:
             strings = _xlsx_shared_strings(stream, budget)
     if (info := _book_part("/styles", "xl/styles.xml")) is not None:
         try:
-            styles = _xlsx_date_styles(zf.read(info))
+            styles = xlsx_formats.styles(zf.read(info))
         except (ET.ParseError, ValueError):
-            notes.append("Spreadsheet styles could not be read; dates may appear as numbers")
+            notes.append("Spreadsheet styles could not be read; dates and percentages may appear as plain numbers")
     in_1904 = any((elem.get("date1904") or "").lower() in {"1", "true", "on"} for elem in book.iterfind("{*}workbookPr"))
     reader = _XlsxSheets(strings, styles, CALENDAR_MAC_1904 if in_1904 else WINDOWS_EPOCH)
 
@@ -761,6 +873,8 @@ def _read_xlsx(zf: zipfile.ZipFile, places: list[tuple[int | str, str]] | None =
             break
 
         sheet_lines = [header_line]
+        rows: list[tuple[int, list[str]]] = []
+        room = budget.remaining
         missing_formulas, cols_capped, rows_capped = 0, False, False
         with zf.open(info) as stream:
             for number, row in reader.rows(stream):
@@ -769,11 +883,14 @@ def _read_xlsx(zf: zipfile.ZipFile, places: list[tuple[int | str, str]] | None =
                     notes.append(f"Sheet {safe_sheet} exceeded {MAX_XLSX_ROWS_PER_SHEET} rows; remaining rows were not read")
                     break
                 values: dict[int, Any] = {}
+                last_formula = -1
                 for column, value, unsaved in reader.cells(row):
                     if column >= MAX_XLSX_COLS_PER_ROW:
                         cols_capped = cols_capped or unsaved or value is not None
                         continue
-                    missing_formulas += unsaved
+                    if unsaved:
+                        missing_formulas += 1
+                        last_formula = max(column, last_formula)
                     if value is not None:
                         values[column] = value
 
@@ -787,19 +904,30 @@ def _read_xlsx(zf: zipfile.ZipFile, places: list[tuple[int | str, str]] | None =
                     if cell_str := _format_xlsx_cell(value, budget):
                         cells.extend([""] * (column - len(cells)))
                         cells.append(cell_str)
-                        row_chars += len(cell_str) + 3
-                        if row_chars > budget.remaining + 2:
+                        row_chars += len(cell_str)
+                        if row_chars + 3 * column + 1 > room:
                             break
-                if cells and (taken := budget.take(" | ".join(cells), sep_len=1)):
-                    sheet_lines.append(taken)
-                if stopped_at or budget.exhausted:
+                if cells and last_formula >= len(cells):
+                    cells.extend([""] * (last_formula + 1 - len(cells)))
+                if cells:
+                    rows.append((number, cells))
+                    room -= row_chars + 3 * (len(cells) - 1) + 1
+                if stopped_at or room < 0:
                     break
+        if reader.merges:
+            total_cells = reader.fill(rows, total_cells, room)
+        if reader.incomplete:
+            notes.append(f"Sheet {safe_sheet} has merged cells whose labels could not all be repeated")
+        for _, cells in rows:
+            if taken := budget.take(" | ".join(cells), sep_len=1):
+                sheet_lines.append(taken)
         if stopped_at:
             notes.append(f"Workbook exceeded {stopped_at}; remaining cells were not read")
         elif reader.spent:
             stopped_at = "the reader's limit"
             notes.append("Workbook has more cells, with the empty ones, than the reader's limit; remaining cells were not read")
 
+        notes.extend(f"Read hidden {kind} on sheet {safe_sheet}" for kind in sorted(reader.hidden))
         if cols_capped:
             notes.append(f"Sheet {safe_sheet} had rows wider than {MAX_XLSX_COLS_PER_ROW} columns; extra cells were not read")
         if missing_formulas:

@@ -115,7 +115,7 @@ class _Pages(NamedTuple):
 
 
 # These notes of the readers say nothing about text that is missing.
-_NOTHING_MISSING = re.compile(r" is hidden$| is empty$|^Spreadsheet styles| was not read again$| encoding was guessed$|^Unknown charset|"
+_NOTHING_MISSING = re.compile(r"^Read hidden (?:rows|columns|cells) on sheet | is hidden$| is empty$|^Spreadsheet styles| was not read again$| encoding was guessed$|^Unknown charset|"
                               r" more than one sender$| no readable text|^\d+ hidden parts? |^\d+ images? ")
 
 

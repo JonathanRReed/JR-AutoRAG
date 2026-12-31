@@ -1448,8 +1448,8 @@ def test_update_can_read_unchanged_office_files_again(tmp_path, folder, capsysbi
     assert json.loads(capsysbinary.readouterr().out)["counts"]["unchanged"] == 5
     assert main([*update, "--reread-office"]) == FOUND
     output = capsysbinary.readouterr()
-    assert b"Reading 2 Word and PowerPoint files again" in output.err
-    assert json.loads(output.out)["counts"]["unchanged"] == 3
+    assert b"Reading 3 Office files again" in output.err
+    assert json.loads(output.out)["counts"]["unchanged"] == 2
     assert main(update) == FOUND
     assert json.loads(capsysbinary.readouterr().out)["counts"]["unchanged"] == 5
 
