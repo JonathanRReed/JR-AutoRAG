@@ -38,7 +38,7 @@ Results that fit equally well now come in the order of their file names. So it m
 
 ### Personal data is masked in more cases
 
-This holds for shelves and for documents in the app. A shelf that masks personal data is held back until the next `shelf update`, which reads some of its files again. Shelves that keep personal data stay as they are. In the app it holds for documents that you add from now on. To get it for an older one, delete it and add it again.
+This holds for shelves and for documents in the app. A shelf that masks personal data is held back until the next `shelf update`, which reads some of its files again. Shelves that keep personal data stay as they are. In the app it also holds for the documents that are already there. Only a birth date in one of those can still be missed, until you delete the document and add it again.
 
 ### You can release a file that a shelf holds back
 

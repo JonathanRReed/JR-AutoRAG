@@ -442,6 +442,30 @@ def test_personal_data_is_masked_in_every_document(agent, tmp_path, monkeypatch,
     assert agent.ask("verify", citation=hit["citation"], quote="The crane stops.")["exit_code"] == FOUND
 
 
+@pytest.mark.parametrize("line,hidden", [
+    ("Please send to server@pier.example today.", ["pier"]),
+    ("Ask anna.miller@pier.import (the office) first.", ["anna", "miller", "pier"]),
+])
+def test_personal_data_is_masked_in_documents_of_older_versions(agent, tmp_path, monkeypatch, line, hidden):  # noqa: F811
+    monkeypatch.setattr("app.core.ingest.text_to_store", lambda text, screened: screened)  # What they stored.
+    (tmp_path / "more").mkdir()
+    (tmp_path / "more" / "pier list.txt").write_text(f"Boats leave at noon.\n\n{line}\n\nThe crane stops.")
+    agent.ask("index", paths=[str(tmp_path / "more")])
+    stored = next(d.text for d in agent.container.document_store.list() if "crane" in d.text)
+    assert all(part in stored for part in hidden[-1:])
+    monkeypatch.setenv("AUTORAG_PII_REDACT", "true")
+    hit = agent.ask("find", words="crane stops")["results"][0]
+    said = [agent.ask("read", place=place)["text"] for place in (hit["citation"], hit["document_id"])]
+    said += [json.dumps(agent.ask("verify", citation=hit["citation"], quote=line)["checks"][0].get("closest"))]
+    text = " ".join(said)
+    assert "Boats leave at noon." in text and "[FILTERED]" in text and "\u2588" in text and not [part for part in hidden if part in text]
+    assert stored[hit["match"]["start"]:hit["match"]["end"]] == "crane stops"
+    assert agent.ask("verify", citation=hit["citation"], quote="The crane stops.")["exit_code"] == FOUND
+    for word in hidden[:-1]:  # The last one is also in the name of the file.
+        assert agent.ask("find", words=word)["total"] == 0
+    assert next(d.text for d in agent.container.document_store.list() if "crane" in d.text) == stored
+
+
 def test_another_keys_document_looks_like_none(agent, monkeypatch):  # noqa: F811
     citation = agent.ask("find", words="Cats are welcome")["results"][0]["citation"]
     document = agent.document("notes")

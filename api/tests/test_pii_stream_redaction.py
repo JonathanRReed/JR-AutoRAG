@@ -22,6 +22,7 @@ from app.core.pii_detector import (
     PIIValueMemory,
     StreamingRedactor,
     clip_text,
+    mask_texts,
     redact_text,
 )
 
@@ -624,3 +625,45 @@ def test_many_uuids_next_to_numbers_scan_in_near_linear_time():
         gc.enable()
     # Eight times the input. A scan of every UUID per match, or a new copy of the text per match, costs far more.
     assert large < max(small, 0.01) * 24, (small, large)
+
+
+@pytest.mark.parametrize("stored,shown", [
+    ("Write to anna@[FILTERED].example today.", "Write to [EMAIL_REDACTED][FILTERED][EMAIL_REDACTED] today."),
+    ("Write to anna.[FILTERED]@pier.example.", "Write to [EMAIL_REDACTED][FILTERED][EMAIL_REDACTED]"),
+    ("Please [FILTERED]@pier.example today.", "Please [FILTERED][EMAIL_REDACTED] today."),
+    ("<a.b@[FILTERED]-x.[FILTERED]>", "<[EMAIL_REDACTED][FILTERED][EMAIL_REDACTED][FILTERED]>"),
+    ("See [FILTERED].example, page 2", "See [FILTERED][EMAIL_REDACTED], page 2"),
+    ("Call 555-[FILTERED]-4567 now", "Call [PHONE_REDACTED]-[FILTERED]-[PHONE_REDACTED] now"),
+    ("Call [FILTERED]555 123 now", "Call [FILTERED][PHONE_REDACTED] now"),
+])
+def test_personal_data_beside_filtered_is_masked(stored, shown):
+    assert redact_text(stored) == (shown, True)
+    blocks = mask_texts(stored, stored=True)[0]
+    assert len(blocks) == len(stored) and re.sub("\u2588+", "#", blocks) == re.sub(r"\[[A-Z]+_REDACTED\]", "#", shown)
+    assert mask_texts(stored)[0].count("\u2588") < blocks.count("\u2588")
+
+
+@pytest.mark.parametrize("text", [
+    "Read [FILTERED]v=0F7hlz0DKXk&feature=you",
+    "Run [FILTERED]8.5.0 and [FILTERED]self.load_menu('0101');",
+    "[FILTERED] 2024 was a good year. In 2024 [FILTERED].",
+    "[FILTERED] anna met bo. @home [FILTERED]",
+    "RETRI[FILTERED]DEFERRED, [FILTERED]s",
+    "[FILTERED]12345678-1234-4123-8123-123456789abc",
+])
+def test_ordinary_words_beside_filtered_are_kept(text):
+    assert redact_text(text) == (text, False)
+    assert mask_texts(text, stored=True) == [text]
+
+
+def test_streaming_beside_filtered_matches_one_shot():
+    rng = random.Random(12)
+    fragments = ["[FILTERED]", "[FILTERED]", "@", ".com", ".", "-", "anna", "555", "4567", "(", ")", " ", " ", "\n", "born ", EMAIL, PHONE, DOB, "x" * 30]
+    for _ in range(1500):
+        raw = "".join(rng.choice(fragments) for _ in range(rng.randint(2, 30)))
+        tokens, at = [], 0
+        while at < len(raw):
+            size = rng.randint(1, 12)
+            tokens.append(raw[at:at + size])
+            at += size
+        assert "".join(stream(tokens)[0]) == redact_text(raw)[0], raw

@@ -35,6 +35,7 @@ from ..core.pii_detector import (
     PIIType,
     PIIValueMemory,
     get_pii_detector,
+    left_beside_filtered,
     pii_redaction_state,
     redact_text,
 )
@@ -400,7 +401,7 @@ def get_document_span(
             match
             for match in (full_detection.matches if full_detection is not None else [])
             if match.pii_type is not PIIType.UNKNOWN
-        ]
+        ] + left_beside_filtered(full_text)
         memory = PIIValueMemory(
             detector=_SingleFullTextDetector(detector, full_text, full_detection)
         )

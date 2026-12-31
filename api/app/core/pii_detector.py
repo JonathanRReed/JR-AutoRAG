@@ -21,6 +21,7 @@ import logging
 import os
 from bisect import bisect_right
 import re
+import string
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -623,6 +624,52 @@ def _replace_spans(text: str, spans: list[PIIMatch], new_text: Callable[[PIIMatc
     return "".join(parts) + text[position:]
 
 
+FILTERED = "[FILTERED]"  # Stands in stored texts in the place of a phrase.
+_ADDRESS_SIGNS = frozenset(string.ascii_letters + string.digits + "._%+@-")
+_ADDRESS_PART = re.compile(r"[A-Za-z0-9._%+@-]*")
+_DOMAIN_END = re.compile(r"\.[A-Za-z]{2,}\Z")
+_DIGIT_GROUPS = r"([+(]{0,2}\d(?:[-./() +]{0,2}\d)*)"
+_DIGITS_BEFORE = re.compile(rf"(?<!\w){_DIGIT_GROUPS}[-./()+]*\Z")
+_DIGITS_AFTER = re.compile(rf"[-./()+]*?{_DIGIT_GROUPS}(?!\w)")
+_DIGITS_REACH = max(PII_MAX_MATCH_LEN.values()) + 1
+
+
+def left_beside_filtered(text: str) -> list[PIIMatch]:
+    """What can be left of a value directly beside ``[FILTERED]`` in a stored text. No pattern matches it. The places can overlap.
+
+    That is all up to the next space when it has an @ or the ending of a domain, and digits with a group of three or more.
+    """
+    found: list[PIIMatch] = []
+    marker, last = text.find(FILTERED), 0
+    ids = [one.span() for one in _UUID.finditer(text)] if marker >= 0 else []
+    while marker >= 0:
+        low = marker
+        while low > last and text[low - 1] in _ADDRESS_SIGNS:
+            low -= 1
+        markers, pieces = [marker], [(low, marker)]
+        while True:
+            low = markers[-1] + len(FILTERED)
+            last = _ADDRESS_PART.match(text, low).end()
+            pieces.append((low, last))
+            if not text.startswith(FILTERED, last):
+                break
+            markers.append(last)
+        if any("@" in text[low:high] for low, high in pieces) or _DOMAIN_END.search(text, *pieces[-1]):
+            found += [PIIMatch(PIIType.EMAIL, text[low:high], low, high) for low, high in pieces if low < high]
+        for at in markers:
+            after = at + len(FILTERED)
+            low, high = max(0, at - _DIGITS_REACH), after + _DIGITS_REACH
+            while text[low - 1:low].isdigit():
+                low -= 1
+            while text[high:high + 1].isdigit():
+                high += 1
+            for digits in (_DIGITS_BEFORE.search(text, low, at), _DIGITS_AFTER.match(text, after, high)):
+                if digits and re.search(r"\d{3}", digits[1]) and not _overlaps_a_span(ids, *digits.span(1)):
+                    found.append(PIIMatch(PIIType.PHONE, digits[1], *digits.span(1)))
+        marker = text.find(FILTERED, last)
+    return found
+
+
 def _value_matches(
     text: str,
     detector: PIIDetector,
@@ -631,7 +678,8 @@ def _value_matches(
 ) -> list[PIIMatch]:
     """Spans that ``redact_text`` replaces, ending after ``start_at``.
 
-    Sensitive keywords are dropped. Values registered in ``memory`` are
+    Sensitive keywords are dropped. What is left of a value beside
+    ``[FILTERED]`` counts as one (see ``left_beside_filtered``). Values registered in ``memory`` are
     found wherever they appear, even where no pattern would match them.
     Overlapping matches (an SSN that runs into a card number, or two
     card-shaped windows in a run of digit groups) are merged into one span
@@ -640,6 +688,7 @@ def _value_matches(
     the streaming redactor agree with one-shot redaction.
     """
     found = [m for m in detector.detect(text).matches if m.pii_type is not PIIType.UNKNOWN]
+    found += left_beside_filtered(text)
     if memory is not None:
         found.extend(memory.find(text))
     kept: list[PIIMatch] = []
@@ -858,7 +907,7 @@ def redact_text(
     return detector.redact(text, kept), True
 
 
-# Raise this when anything but the patterns changes what ``mask_texts`` hides. A test says when to think of it.
+# Raise this when anything but the patterns changes what ``mask_texts`` or ``redact_text`` hides. A test says when to think of it.
 MASKING_VERSION = 2
 
 
@@ -868,10 +917,10 @@ def masking_rules() -> str:
     return f"{MASKING_VERSION} {hashlib.sha256(patterns.encode()).hexdigest()[:12]}"
 
 
-def mask_texts(*texts: str) -> list[str]:
-    """The texts with a block for each letter that ``redact_text`` would replace, so every place in them stays where it is.
+def mask_texts(*texts: str, stored: bool = False) -> list[str]:
+    """The texts with a block for each letter of a value, so every place in them stays where it is.
 
-    A value found in one of them is masked in all.
+    A value found in one of them is masked in all. With ``stored`` also what is left of one beside ``[FILTERED]``, as in ``redact_text``.
     """
     detector = get_pii_detector()
     memory = PIIValueMemory(detector)
@@ -881,7 +930,9 @@ def mask_texts(*texts: str) -> list[str]:
         values.append(found)
         if not memory.full:
             memory._remember(text, found)
-    if not len(memory):
+        if stored:
+            found += left_beside_filtered(text)
+    if not any(values):
         return list(texts)
     memory._rebuild_lookup()
     masked = []
@@ -1113,6 +1164,7 @@ __all__ = [
     "mask_texts",
     "redact_payload",
     "clip_text",
+    "left_beside_filtered",
     "StreamingRedactor",
     "PIIValueMemory",
 ]

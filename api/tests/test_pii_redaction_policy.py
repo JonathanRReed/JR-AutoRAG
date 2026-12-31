@@ -1132,6 +1132,43 @@ def test_cache_identity_differs_between_redaction_states(tmp_path, monkeypatch):
     assert on._cache_config_hash(None) == off._cache_config_hash(None)
 
 
+def test_an_answer_from_before_the_masking_changed_is_not_used_again(tmp_path, monkeypatch):
+    orchestrator = build_pipeline(tmp_path, monkeypatch, required=True)["orchestrator"]
+    before = orchestrator._cache_config_hash(None)
+    monkeypatch.setattr(pii_detector, "MASKING_VERSION", pii_detector.MASKING_VERSION + 1)
+    assert orchestrator._cache_config_hash(None) != before
+
+
+class PromptProvider:
+    """Keeps what it was sent, and answers with it."""
+
+    def __init__(self) -> None:
+        self.sent = ""
+
+    async def chat(self, messages, **kwargs) -> str:
+        text = "\n".join(message["content"] for message in messages)
+        self.sent += text
+        return text
+
+    async def chat_stream(self, messages, **kwargs) -> AsyncIterator[str]:
+        text = await self.chat(messages)
+        for at in range(0, len(text), 7):
+            yield text[at:at + 7]
+
+
+@pytest.mark.asyncio
+async def test_personal_data_in_documents_of_older_versions_reaches_no_model_and_no_answer(tmp_path, monkeypatch):
+    text = "Payroll questions go to dana.whitfield@[FILTERED].example or to [FILTERED].office@pier.example. Payroll handles them on weekdays."
+    pipeline = build_pipeline(tmp_path, monkeypatch, required=True, doc_text=text)
+    provider = pipeline["orchestrator"]._provider = PromptProvider()
+    tokens: list[str] = []
+    result = await ask(pipeline, on_token=tokens.append)
+    texts = {**persisted_text(pipeline), "prompt": provider.sent, "stream": "".join(tokens), "result": json.dumps(result, default=str)}
+    assert "[EMAIL_REDACTED][FILTERED]" in provider.sent and "[EMAIL_REDACTED][FILTERED]" in texts["stream"]
+    for where, said in texts.items():
+        assert not [part for part in ("dana", "whitfield", "office@", "pier.example") if part in said], where
+
+
 def test_later_iterations_record_the_query_length_not_its_words():
     """A refined query is built from chunk words, so its text is not recorded."""
     from app.core.orchestrator import _iteration_query_field
@@ -1215,12 +1252,13 @@ async def test_values_in_remembered_turns_are_registered_before_the_follow_up(tm
 
 
 def test_a_change_of_the_masking_is_noticed() -> None:
-    """Texts on a shelf are masked again when ``masking_rules`` changes. The patterns are part of that name, but this code isn't."""
+    """Texts on a shelf are masked again when ``masking_rules`` changes, and kept answers aren't used any more. The patterns are part of that name, but this code isn't."""
     detector, memory = pii_detector.PIIDetector, pii_detector.PIIValueMemory
     code = "".join(inspect.getsource(one) for one in (
         pii_detector._emails, pii_detector._number_ranges, pii_detector._candidates,
         detector.detect, detector._validate_match, detector._luhn_check, memory, pii_detector.mask_texts, pii_detector._value_matches, pii_detector._merge_spans,
-        pii_detector._literal_context_ok, pii_detector._numeric_context_ok, pii_detector._overlaps_a_span, pii_detector._phone_context_ok, pii_detector._has_birth_context))
-    code += repr((pii_detector._NUMBER_SIGN, pii_detector._BEFORE_AT, pii_detector._BOUNDARY))
-    assert (pii_detector.MASKING_VERSION, hashlib.sha256(code.encode()).hexdigest()[:12]) == (2, "e0d0943cff8f"), \
+        pii_detector._literal_context_ok, pii_detector._numeric_context_ok, pii_detector._overlaps_a_span, pii_detector._phone_context_ok, pii_detector._has_birth_context,
+        pii_detector.left_beside_filtered))
+    code += repr((pii_detector._NUMBER_SIGN, pii_detector._BEFORE_AT, pii_detector._BOUNDARY, pii_detector._DIGITS_BEFORE, pii_detector._DIGITS_AFTER))
+    assert (pii_detector.MASKING_VERSION, hashlib.sha256(code.encode()).hexdigest()[:12]) == (2, "bda00bb06ab3"), \
         "If mask_texts hides something else now, raise MASKING_VERSION. Then put the new digest here."
