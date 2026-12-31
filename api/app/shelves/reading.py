@@ -22,7 +22,6 @@ import time
 import zlib
 from collections import Counter
 from collections.abc import Iterable, Iterator
-from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -42,6 +41,7 @@ LONGEST_TEXT = 40_000_000
 MEMORY = 1_500_000_000
 _READ_SECONDS = 25  # Until the text is out of the file.
 _MOST_SECONDS = 300  # With the checks, which take longer the longer the text is.
+_CHECKS = 5  # So many times the checks go through the text of a file that a person looks at.
 _HELPER_SECONDS = 10
 FIRST_PAGES = 3
 _LONGEST_PASSAGE = 900
@@ -387,18 +387,22 @@ def read(path: Path, name: str, kind: str, *, redact: bool, first: bool = False,
     markdown = kind in MARKDOWN
     title, sheets = " ".join(pages.title.split())[:500], [part for part, *_ in spans if isinstance(part, str)]
     beside = [title, *sheets, *pages.labels.values(), *pages.left_out]
-    with collected() if released or look else nullcontext([]) as found:
-        checked, phrases, flagged = _screened(text, name, beside, markdown)
+    checked, phrases, flagged = _screened(text, name, beside, markdown)
     phrases += sum(one.phrases for _, one in pages.seen.values())
     held_pages = {number for number, one in (pictures or {}).items() if one.held}
     flagged = flagged or bool(held_pages)
     if flagged and (released or look):
-        whole, at = findings.whole(name, text, beside)
-        about["found"] = findings.places(whole, found, [
+        _allow_more_time(_CHECKS * len(text))
+        parts = findings.Parts(name, text, [*filter(None, beside)])
+        whole, (_, at, *_) = parts.whole()
+        with collected() as words_found:
+            findings.check_all(parts, markdown)
+        found = about["found"] = findings.places(whole, words_found, [
             (at + start + (pages.seen[page][0] if page in pages.seen else 0), at + end) for page, start, end in spans if page in held_pages])
-        about["found"]["unknown"] += len(held_pages - {page for page, *_ in spans})
+        found["unknown"] += len(held_pages - {page for page, *_ in spans})
+        found["left"] = findings.can_be_released(found) and findings.something_left(parts, found["places"], markdown, redact)
         if look:
-            about["blocks"] = findings.blocks(mask_texts(whole)[0] if redact else whole, about["found"]["places"])
+            about["blocks"] = findings.blocks(mask_texts(whole)[0] if redact else whole, found["places"])
     if checked != text:  # Every place behind a phrase that was taken out has moved.
         text, spans, sheets = checked, [], []
     names = [name, title, *sheets, *pages.labels.values(), *pages.left_out]

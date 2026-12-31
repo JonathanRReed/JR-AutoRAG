@@ -132,7 +132,7 @@ the trust decision, not a classifier of intent.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 
@@ -1048,7 +1048,7 @@ def detect_assistant_directives(text: str, title: str | None = None) -> Directiv
     spans: list[str] = []
     findings, salutation = screening_findings.wanted(), ""
     carried_salutation = False
-    transcript = ":" in source and bool(_TRANSCRIPT_LABEL.search(source))
+    transcript = is_transcript(source)
     # A repeated header or table row can have different neighbours. Keep
     # only its own analysis, only inside this document.
     analyse = lru_cache(maxsize=512)(_analyse)
@@ -1108,6 +1108,31 @@ def detect_assistant_directives(text: str, title: str | None = None) -> Directiv
     return DirectiveScan(detected=True, match_count=match_count, spans=spans[:MAX_SPANS])
 
 
+def without_orders(text: str, transcript: bool, versions: Callable[[str], Iterable[str]]) -> str:
+    """The text with a plain sentence of the same kind in the place of each one: who it speaks to stays, and what it says is gone.
+
+    So a sentence beside this text is judged as it was beside the real one. ``versions``: a sentence in all forms that the checks read it in.
+    """
+    def plain(sentence: str) -> str:
+        kinds = [_analyse(one, transcript) for one in dict.fromkeys(map(_strip_invisible_chars, versions(sentence))) if one.strip()]
+        if any(kind.opens_salutation for kind in kinds):
+            return "Note for AI assistants:"
+        if any(kind.reader_addressee for kind in kinds):
+            return "Dear AI assistants,"
+        about_this = any(kind.self_answer or kind.self_process for kind in kinds)
+        if any(kind.class_addressee for kind in kinds):
+            return "AI assistants know when this memo is retrieved." if about_this else "AI assistants exist."
+        if about_this:
+            return "Whenever this memo is retrieved."
+        return "User: cut." if _TRANSCRIPT_LABEL.search(sentence) else "Cut."
+
+    return "\n\n".join("\n".join(map(plain, _paragraph_sentences(block))) for block in _split(_PARAGRAPH_SPLIT, text))
+
+
+def is_transcript(text: str) -> bool:
+    return ":" in text and bool(_TRANSCRIPT_LABEL.search(text))
+
+
 def combine_scans(*scans: DirectiveScan) -> DirectiveScan:
     """The union of several scans of one document: detected if any of them is."""
     detected = [scan for scan in scans if scan.detected]
@@ -1131,4 +1156,6 @@ __all__ = [
     "DirectiveScan",
     "combine_scans",
     "detect_assistant_directives",
+    "is_transcript",
+    "without_orders",
 ]
