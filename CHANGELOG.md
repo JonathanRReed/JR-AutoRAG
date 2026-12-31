@@ -122,6 +122,14 @@ The reader panel says "still being read" for a new file, where it said "0 chunks
 
 The exam now says that your documents are still being read. Before, it said that it had no documents to use, or asked you to add more.
 
+### Your own files in the data folder stay
+
+When you delete documents, the app deletes only files that it wrote itself. Before, a file you kept in its data folder could be deleted too if its name looked like one of the app's.
+
+A folder of the app can be a link to another disk, and two installations can share that place. Each deletes only its own files there. If the disk isn't connected when you delete documents, the app says so, and it removes its files the next time it starts with the disk.
+
+The log names each file that looks like one of the app's and stays.
+
 ### Replacing or deleting one file
 
 You can keep browsing the Library when files in a watched folder change during a rebuild. The Library saves the new text and shows the files as processing until search catches up.

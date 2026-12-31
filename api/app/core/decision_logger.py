@@ -15,13 +15,20 @@ This data can be used to fine-tune:
 from __future__ import annotations
 
 import json
+import logging
+import os
 import threading
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .own_files import OwnList, is_away, is_linked, plain_file, say_what_stays
 from .paths import bind_to_data_dir, data_path, is_stale
+from .persistence import _atomic_write_text
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -100,13 +107,13 @@ class HardNegativeExample:
 _LOG_NAMES = frozenset({"gate_decisions", "route_decisions", "retrieval_verdicts", "answer_quality", "hard_negatives"})
 
 
-def _flushed_at(path: Path) -> datetime | None:
+def _flushed_at(path: Path, strict: bool = False) -> datetime | None:
     """When this logger flushed ``path``, or None if it is not a file this logger writes.
 
     Only the files this logger writes: another .jsonl kept beside them is not
     ours to delete, whatever its name ends with.
     """
-    if path.stem[:-16] not in _LOG_NAMES or path.stem[-16:-15] != "_":
+    if path.stem[:-16] not in _LOG_NAMES or path.stem[-16:-15] != "_" or not plain_file(path, strict):
         return None
     try:
         return datetime.strptime(path.stem[-15:], "%Y%m%d_%H%M%S").replace(tzinfo=UTC)
@@ -134,6 +141,7 @@ class RAGDecisionLogger:
         """
         self.log_dir = Path(log_dir) if log_dir is not None else data_path("rag_training_logs")
         self.log_dir.mkdir(parents=True, exist_ok=True)
+        self._own = OwnList(self.log_dir)
 
         self._gate_logs: list[GateDecisionLog] = []
         self._route_logs: list[RouteDecisionLog] = []
@@ -310,7 +318,10 @@ class RAGDecisionLogger:
                 len(self._hard_negatives)
             )
             if total >= self._flush_threshold:
-                self.flush()
+                try:
+                    self.flush()
+                except TimeoutError:  # Another process is saving. What isn't written stays here, and the next entry tries again.
+                    logger.warning("The training logs were not written yet: another process is saving")
 
     def flush(self) -> None:
         """Flush all logs to disk."""
@@ -339,11 +350,31 @@ class RAGDecisionLogger:
 
     def _write_logs(self, filename: str, logs: list) -> None:
         """Write logs to JSONL file."""
-        with self._lock:
-            filepath = self.log_dir / filename
+        with self._lock, self._own.alone():
+            filepath = self._free_place(self.log_dir / filename)
+            text = "".join(json.dumps(asdict(log)) + "\n" for log in logs)
+            before = filepath.read_text(encoding="utf-8") if filepath.exists() else ""
+            if not before or self._own.holds(filepath):
+                self._own.note(filepath.name, (before + text).replace("\n", os.linesep).encode())
+            if is_linked(self.log_dir):  # Whole or not at all, because half a log would be in no list.
+                with self._own.saving() as begin:
+                    _atomic_write_text(filepath, before + text, begin)
+                return
             with open(filepath, "a", encoding="utf-8") as f:
-                for log in logs:
-                    f.write(json.dumps(asdict(log)) + "\n")
+                f.write(text)
+
+    def _free_place(self, path: Path) -> Path:
+        """In a linked folder another installation can have a log of the same second. Then the next free second is taken."""
+        while is_linked(self.log_dir):
+            try:
+                path.open("xb").close()
+                break
+            except FileExistsError:
+                if self._own.holds(path):
+                    break
+                then = datetime.strptime(path.stem[-15:], "%Y%m%d_%H%M%S") + timedelta(seconds=1)
+                path = path.with_name(f"{path.stem[:-15]}{then:%Y%m%d_%H%M%S}.jsonl")
+        return path
 
     def files_before(self, cutoff: datetime) -> list[Path]:
         """Log files flushed before ``cutoff``.
@@ -352,12 +383,26 @@ class RAGDecisionLogger:
         that time or earlier. Files whose names carry no timestamp are left out.
         """
         with self._lock:
-            old: list[Path] = []
-            for path in self.log_dir.glob("*.jsonl"):
-                flushed = _flushed_at(path)
-                if flushed is not None and flushed < cutoff:
-                    old.append(path)
-            return old
+            old = [path for path in self.log_dir.glob("*.jsonl") if (flushed := _flushed_at(path)) is not None and flushed < cutoff]
+            stays = self._not_ours(old)
+            say_what_stays(self.log_dir, (path.name for path in stays))
+            return [path for path in old if path not in stays]
+
+    def _not_ours(self, logs: Iterable[Path]) -> list[Path]:
+        """In a linked folder, another installation can have files with such names."""
+        if not is_linked(self.log_dir):
+            return []
+        noted = self._own.prints()
+        return [path for path in logs if not self._own.holds(path, noted=noted)]
+
+    def what_stays(self) -> str | None:
+        """One sentence for whoever deleted documents, about logs in a linked folder that are in no list."""
+        with self._lock:
+            count = len(self._not_ours(path for path in self.log_dir.glob("*.jsonl") if _flushed_at(path) is not None))
+        if not count:
+            return None
+        return (f"{count} log file{'s' if count > 1 else ''} with questions stayed in {self.log_dir.name}. That folder is a link, "
+                "and the app can't tell whether this installation wrote them. Delete them there if they're yours.")
 
     def clear(self) -> int:
         """Drop the unflushed entries and delete every log file this logger wrote.
@@ -371,18 +416,28 @@ class RAGDecisionLogger:
             self._verdict_logs = []
             self._quality_logs = []
             self._hard_negatives = []
-            removed = 0
+            if is_away(self.log_dir):
+                self._own.mark()
+                return 0
+            removed, stays = 0, []
             first: OSError | None = None
+            self._own.remove_half_written()
+            noted = self._own.prints()
             for path in self.log_dir.glob("*.jsonl"):
-                if _flushed_at(path) is None:
-                    continue
                 try:
+                    if _flushed_at(path, strict=True) is None:
+                        continue
+                    if is_linked(self.log_dir) and not self._own.holds(path, strict=True, noted=noted):
+                        stays.append(path.name)
+                        continue
                     path.unlink()
                     removed += 1
                 except FileNotFoundError:
                     pass
                 except OSError as exc:
                     first = first or exc
+            self._own.drop_gone()
+            say_what_stays(self.log_dir, stays)
             if first is not None:
                 raise first
             return removed

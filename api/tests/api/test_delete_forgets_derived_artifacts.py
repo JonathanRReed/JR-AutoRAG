@@ -118,8 +118,9 @@ def _derive(container: ServiceContainer) -> None:
     builder._trees = dict(trees)
     builder.set_status("graph_rag", ArtifactStatus.READY, "v1")
     builder.set_status("raptor", ArtifactStatus.READY, "v1")
-    (builder._persist_path / "graph_v1.json").write_text(json.dumps(graph.to_dict()))
-    (builder._persist_path / "hierarchy_v1.json").write_text(json.dumps({doc_id: {} for doc_id in trees}))
+    (builder._persist_path / "graph_1767150000.5:1.json").write_text(json.dumps(graph.to_dict()))
+    (builder._persist_path / "hierarchy_1767150000.5:1.json").write_text(
+        json.dumps({doc_id: {"doc_id": doc_id, "node_count": len(tree.nodes)} for doc_id, tree in trees.items()}))
 
 
 def _served(client: TestClient) -> tuple[dict, dict]:

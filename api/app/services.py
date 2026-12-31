@@ -35,6 +35,7 @@ from .core import (
 from .core.autotune.exam import Exam
 from .core.document_view import DocumentView, is_masked
 from .core.orchestrator import planner_config_state, restore_planner_config_state
+from .core.own_files import finish_deletions
 from .core.paths import configured_data_dir, keep_private, migrate_legacy_files, set_active_data_dir
 from .core.secrets_vault import restore_key_changes
 from .schemas.config import AppConfig, ProviderConfig
@@ -124,6 +125,7 @@ class ServiceContainer:
         # the container is alive.
         set_active_data_dir(data_dir, owner=self)
         migrate_legacy_files()
+        finish_deletions(data_dir)
         self.config_store = ConfigStore(data_dir / "config.json")
         self.document_store = DocumentStore(
             data_dir / "documents.db",
@@ -194,6 +196,8 @@ class ServiceContainer:
             document_store=self.document_store,
         )
         self.orchestrator.rebuild(cfg)
+        for files in (self.orchestrator._artifact_builder, self.ingest._langextract):
+            files.take_over(lambda: {doc.id for doc in self.document_store.list()})
         self.exam = Exam(self)
         self.ingest.set_on_index_updated(self.orchestrator.sync_derived_from_retriever)
         self.retrieval_engine.start_loading(

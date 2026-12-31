@@ -464,7 +464,7 @@ def test_a_half_written_file_goes_with_the_index(tmp_path):
     old = store.add(title="Memo", text="The vault is behind the lamp.")
     engine.build()
     engine.save_index()
-    half = folder / ".default_chunks.json.x1.tmp"
+    half = folder / ".default_chunks.json.x1_abcde.tmp"
     half.write_text("The vault is behind")
     new = Document(old.id, "Memo", "The vault has moved.", {})
     store.upsert(new)

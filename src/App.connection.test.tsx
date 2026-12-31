@@ -67,6 +67,8 @@ type Server = {
   readKey: string | null;
   provider: string;
   docs: unknown[];
+  // What DELETE /documents[/:id] says it could not remove yet.
+  deleteLeaves?: string;
   // Documents the search model has yet to read.
   unread?: string[];
   gates: Record<string, Promise<unknown>>;
@@ -336,7 +338,7 @@ const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const id = decodeURIComponent(url.pathname.slice("/documents/".length));
       server.docs = server.docs.filter(doc => (doc as { id: string }).id !== id);
     }
-    return json(200, { status: "deleted" });
+    return server.deleteLeaves ? json(200, { message: server.deleteLeaves }) : new Response(null, { status: 204 });
   }
   if (method === "PUT" && /^\/documents\/[^/]+\/trust$/.test(url.pathname)) {
     const denied = authFailure();
@@ -1938,6 +1940,15 @@ describe("Operation identity across a connection switch", () => {
     expect(statusLog.slice(before.status)).toEqual([]);
     expect(toasts()).toEqual(before.toasts);
     expect(documentCount()).toBe("2");
+  });
+
+  test("a delete says which files of the app are still on a disk that isn't connected", async () => {
+    await setup();
+    serverA.deleteLeaves = "The app's own files in artifacts couldn't be removed.";
+    await clickDocumentsButton("Delete");
+    await settle();
+    expect(documentCount()).toBe("0");
+    expect(toasts()).toContain("Document deleted: The app's own files in artifacts couldn't be removed.");
   });
 
   test("a same-connection delete still refreshes through A and announces the result", async () => {

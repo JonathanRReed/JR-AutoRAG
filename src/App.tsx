@@ -206,6 +206,13 @@ const scopedFetchJson = async <T,>(scope: ConnectionScope, path: string, init?: 
   return response.json();
 };
 
+// A deletion answers with a sentence when files of the app are on a disk that isn't connected.
+const leftBehind = async (response: Response): Promise<string | undefined> => {
+  if (response.status !== 200) return undefined;
+  const body = await response.json().catch(() => null) as { message?: string } | null;
+  return body?.message;
+};
+
 const isHttpUrl = (value: string) => {
   try {
     const { protocol } = new URL(value);
@@ -873,10 +880,11 @@ export function App() {
       if (!response.ok) {
         throw new Error(await response.text());
       }
+      const left = await leftBehind(response);
       if (!isCurrentScope(scope)) return;
       forgetDocument(id);
       setStatus(`Deleted ${title}`);
-      toast({ title: "Document deleted", description: title, variant: "success" });
+      toast({ title: "Document deleted", description: left ?? title, variant: "success" });
       void refreshAll(scope);
     } catch (error) {
       if (!isCurrentScope(scope)) return;
@@ -981,9 +989,10 @@ export function App() {
       if (!response.ok) {
         throw new Error(await response.text());
       }
+      const left = await leftBehind(response);
       if (!isCurrentScope(scope)) return;
       setStatus("Knowledge base cleared");
-      toast({ title: "Knowledge base cleared", description: "All documents deleted", variant: "success" });
+      toast({ title: "Knowledge base cleared", description: left ?? "All documents deleted", variant: "success" });
       void refreshAll(scope);
     } catch (error) {
       if (!isCurrentScope(scope)) return;
