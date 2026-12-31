@@ -605,6 +605,25 @@ def test_a_list_that_another_process_keeps_is_not_changed(tmp_path, monkeypatch,
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root can read everything")
+@pytest.mark.parametrize("what", ["one", "all"])
+def test_a_delete_fails_while_the_list_of_a_linked_folder_cannot_be_read(tmp_path, what) -> None:
+    shared = tmp_path / "shared"
+    with _installation(tmp_path / "a", shared) as (container, _):
+        doc_id = _write_all_kinds(container, "Alpha")
+        held = _files(shared)
+        (tmp_path / "a" / LIST).chmod(0o000)
+        client = TestClient(app, raise_server_exceptions=False)
+        assert client.delete(f"/documents/{doc_id}" if what == "one" else "/documents").status_code == 500
+        assert _files(shared) == held
+        finish_deletions(tmp_path / "a")
+        IndexPersistence(tmp_path / "a" / "indexes")
+        (tmp_path / "a" / LIST).chmod(0o600)
+        container.document_store.upsert(Document("b", "B", "The crane stands on the quay.", {}))
+        assert client.delete("/documents").status_code == 204
+        assert _files(shared) == {}
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root can read everything")
 @pytest.mark.parametrize("noted", [False, True])
 @pytest.mark.parametrize("what", ["one", "all"])
 def test_facts_of_an_imported_document_that_cannot_be_read(tmp_path, what, noted) -> None:

@@ -174,11 +174,11 @@ class OwnList:
         return set(self.prints(marks))
 
     def holds(self, path: Path, marks: str = "+-", strict: bool = False, noted: dict[str, set[str]] | None = None) -> bool:
-        """Whether this file still is what this installation wrote. ``strict``: raise if it's there and can't be read."""
-        prints = (self.prints(marks) if noted is None else noted).get(path.name)
-        if not prints:
-            return False
+        """Whether this file still is what this installation wrote. ``strict``: raise if it's there, or the list, and can't be read."""
         try:
+            prints = (self.prints(marks) if noted is None else noted).get(path.name)
+            if not prints:
+                return False
             if not stat.S_ISREG(path.lstat().st_mode):
                 return False
             return _ANY in prints or _print(path) in prints
@@ -217,11 +217,13 @@ class OwnList:
         return found if found and found[3] == self._folder.name else None
 
     def _lines(self) -> list[str]:
+        """Raises if the list of a linked folder can't be read: nothing else tells what in there is ours."""
         try:
-            if plain_file(self._path):
+            if plain_file(self._path, strict=True):
                 return [line for line in self._path.read_text(encoding="utf-8", errors="replace").split("\n") if line]
         except OSError:
-            pass
+            if is_linked(self._folder):
+                raise
         return []
 
     def _change(self, rule: Callable[[list[str]], Callable[[str, re.Match[str]], str | None]], strict: bool = False) -> None:
@@ -234,9 +236,9 @@ class OwnList:
             left = [kept for line in dict.fromkeys(lines) if (kept := new(line, found) if (found := self._mine(line)) else line)]
             return left if left != lines else None
 
-        if changed() is None:  # Mostly so. Then no lock file is made.
-            return
         try:
+            if changed() is None:  # Mostly so. Then no lock file is made.
+                return
             with self.alone():
                 if (left := changed()) is not None:
                     _atomic_write_text(self._path, "".join(f"{line}\n" for line in left))
@@ -244,14 +246,18 @@ class OwnList:
             if strict:
                 raise
             # A name too many in the list is harmless: its file is gone.
-            logger.warning("%s could not be written: %s", self._path, type(error).__name__)
+            logger.warning("%s could not be changed: %s", self._path, type(error).__name__)
 
 
 def finish_deletions(data_dir: Path) -> None:
     """At the start: delete what could not be deleted while its disk was away. ``IndexPersistence`` does it for the index."""
     for folder in (data_dir / name for name in FOLDERS):
         own, done = OwnList(folder), []
-        noted = own.prints("-")
+        try:
+            noted = own.prints("-")
+        except OSError as error:  # The next start tries again. Until then, every delete says that it failed.
+            logger.warning("The list of the app's own files could not be read: %s", type(error).__name__)
+            return
         if folder.is_dir():
             own.remove_half_written()
         for name in noted if folder.is_dir() and folder.name != "indexes" else ():
@@ -313,8 +319,9 @@ class OwnFiles:
         """At the start, in a linked folder: files of an earlier version are ours if they were made from documents stored here."""
         if not is_linked(self._folder):
             return
-        noted, ids = self._list.names(), None
+        ids = None
         try:
+            noted = self._list.names()
             for path in self._folder.iterdir():
                 if path.name not in noted and (made_from := self._made_from(path)):
                     ids = stored() if ids is None else ids

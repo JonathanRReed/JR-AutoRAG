@@ -1039,11 +1039,11 @@ class IndexPersistence:
         self._base_path.mkdir(parents=True, exist_ok=True)
         self._own = OwnList(self._base_path)
         part = re.compile(r"(.+?)(?:_embeddings\.npy|_chunks\.json|(?:_graph|_trees)?(?:_metadata)?\.json)")
-        for name in {found[1] for name in self._own.names("-") if (found := part.fullmatch(name))}:
-            try:
+        try:
+            for name in {found[1] for name in self._own.names("-") if (found := part.fullmatch(name))}:
                 self.delete_index(name, marked=True)  # Its disk was away when it should have gone.
-            except OSError as exc:
-                logger.warning("Could not delete the old index files: %s", exc)
+        except OSError as exc:
+            logger.warning("Could not delete the old index files: %s", exc)
 
     def _metadata_path(self, index_name: str) -> Path:
         return self._base_path / f"{index_name}_metadata.json"
