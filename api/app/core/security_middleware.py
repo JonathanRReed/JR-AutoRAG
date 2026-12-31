@@ -7,7 +7,6 @@ into a cohesive security layer for production deployments.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import os
 import re
 import time
@@ -21,7 +20,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .audit import get_audit_log
-from .auth import get_auth
+from .auth import get_auth, key_id
 from .rate_limiter import get_rate_limiter
 
 # =============================================================================
@@ -256,7 +255,7 @@ async def verify_api_key(
 
     scopes = auth.get_scopes(api_key)
     audit_log = get_audit_log()
-    user_id = hashlib.sha256(api_key.encode()).hexdigest()[:16]
+    user_id = key_id(api_key)
     audit_log.log_auth(
         success=True,
         user_id=user_id + "...",  # Log short hash for identification
@@ -292,7 +291,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if api_key and auth.require_auth() and auth.verify(api_key, required_scope=None):
             # Only key on a verified, enabled API key; otherwise prevent
             # unverified random X-API-Key headers from bypassing IP rate limits.
-            rate_key = f"key:{hashlib.sha256(api_key.encode()).hexdigest()[:16]}"
+            rate_key = f"key:{key_id(api_key)}"
         else:
             client_ip = request.client.host if request.client else "unknown"
             rate_key = f"ip:{client_ip}"

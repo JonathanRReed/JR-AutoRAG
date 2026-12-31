@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import logging
 import os
@@ -16,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from .. import __version__
 from ..core.audit import get_audit_log
-from ..core.auth import get_auth
+from ..core.auth import get_auth, key_id
 from . import is_small_service
 from .contract import NO_ACCESS, AgentError, error_body, serialize
 from .layer import Layer
@@ -167,7 +166,7 @@ class Door:
             raise AgentError(NO_ACCESS, "key_needed", "This app asks for an API key." if not key else "This API key may not do that.",
                              "Set the environment variable JR_AUTORAG_API_KEY to a key with the right to "
                              + ("add documents." if scope == "write" else "read."))
-        return hashlib.sha256(key.encode()).hexdigest()[:16]
+        return key_id(key)
 
 
 def _ask_to_stop(meeting: Meeting) -> bool:

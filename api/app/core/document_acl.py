@@ -260,6 +260,22 @@ class ACLStore:
         self._save(acls)
         self._acls = acls
 
+    def reassign(self, old: str, new: str) -> int:
+        """Give all that ``old`` owns, reads or writes to ``new``, in one write. Returns how many rules changed."""
+        def swap(name: str) -> str:
+            return new if name == old else name
+
+        with self._write_lock:
+            acls = dict(self._acls)
+            changed = [acl for acl in acls.values() if old in (acl.owner, *acl.readers, *acl.writers)]
+            for acl in changed:
+                acls[acl.document_id] = DocumentACL.from_dict({
+                    **acl.to_dict(), "owner": swap(acl.owner), "updated_at": datetime.now(UTC).isoformat(),
+                    "readers": list(dict.fromkeys(map(swap, acl.readers))), "writers": list(dict.fromkeys(map(swap, acl.writers)))})
+            if changed:
+                self._replace(acls)
+            return len(changed)
+
     def list_by_owner(self, owner: str) -> list[DocumentACL]:
         """List all ACLs owned by a user."""
         return [acl for acl in self._acls.values() if acl.owner == owner]
