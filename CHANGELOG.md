@@ -10,6 +10,8 @@ For a Word or PowerPoint file already in your library, remove the library copy i
 
 With masking on, models get the same masked text as search. Optimize shows how many exam questions you saved with the other masking setting.
 
+Masking no longer takes a row total and the year at the start of the next row for one phone number. A phone number with unusual spacing can stay visible. Where search works on masked text, the app makes its index again once. Run `jr-autorag shelf update` for shelves that mask personal data.
+
 The console and exports show saved questions and test reports with the masking that is set now. A masked report has its own checksum, which fits the copy you download. The saved files stay as they are. SECURITY.md says how to clear the trace history.
 
 Adding spreadsheets on a Mac now uses less memory. We added three Excel files and a web page with the default search model on a 24 GB Mac with an M4 Pro. The app started at 3.45 GB and peaked at 3.71 GB. We stopped the earlier run at 9.8 GB during the second workbook. A separate run with 50 sample Word, Excel, PDF and HTML files took 15.9 seconds, up from 14.9 seconds.
