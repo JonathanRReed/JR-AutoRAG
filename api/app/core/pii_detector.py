@@ -104,6 +104,18 @@ PII_PATTERNS = {
         (?:
             \+1{_GAP}?\(?\d{{3}}\)?{_GAP}?\d{{3}}{_GAP}?\d{{4}}  # The plus sign says what it is
             |
+            \+(?:  # Another country code, then a space or hyphen: +44 20 7946 0958
+                # A match may not end in a separated year, unless the digits before the year
+                # are too few to be a number on their own.
+                [2-9]\d{{2}}[\ -](?:[\ -]?\d){{6,12}}(?<![ -](?:19|20)\d\d)  # Three-digit country code: at most 15 digits in all
+                |
+                [2-9]\d{{2}}[\ -](?:[\ -]?\d){{2,5}}[ -](?:19|20)\d\d
+                |
+                [2-9]\d?[\ -](?:[\ -]?\d){{7,13}}(?<![ -](?:19|20)\d\d)  # One- or two-digit country code
+                |
+                [2-9]\d?[\ -](?:[\ -]?\d){{3,6}}[ -](?:19|20)\d\d
+            )
+            |
             (?:1{_GAP}?)?            # Optional country code
             \(?\d{{3}}\)?           # Area code
             (?:                      # Local number
@@ -217,8 +229,9 @@ def _emails(text: str, pattern: re.Pattern[str]) -> Iterator[re.Match[str]]:
 
 # Every phone, SSN and card has two digits and four more, possibly
 # separated. An IP has two dots around an octet, a date two slashes or
-# dashes around a month or day. Take nearby signs together in dense tables.
-_NUMBER_SIGN = re.compile(r"\d(?:\d[-.\s]?\d{4}|\.\d{1,3}\.|[-/]\d{1,2}[-/]).{0,64}", re.DOTALL)
+# dashes around a month or day. A phone number with another country code
+# starts with a plus. Take nearby signs together in dense tables.
+_NUMBER_SIGN = re.compile(r"(?:\d(?:\d[-.\s]?\d{4}|\.\d{1,3}\.|[-/]\d{1,2}[-/])|\+[2-9](?:\d|[ -])).{0,64}", re.DOTALL)
 
 
 def _number_ranges(text: str) -> list[tuple[int, int]]:
@@ -326,7 +339,7 @@ def _phone_context_ok(text: str, start: int, value: str) -> bool:
 # "version" plus two spaces. tests/test_pii_stream_redaction.py checks these
 # numbers against the compiled patterns.
 PII_MAX_MATCH_LEN = {
-    PIIType.PHONE: 17,
+    PIIType.PHONE: 30,
     PIIType.SSN: 11,
     PIIType.CREDIT_CARD: 19,
     PIIType.IP_ADDRESS: 15,
@@ -959,7 +972,7 @@ def redact_text(
 
 
 # Raise this when anything but the patterns changes what ``mask_texts`` or ``redact_text`` hides. A test says when to think of it.
-MASKING_VERSION = 4
+MASKING_VERSION = 7
 
 
 def masking_rules() -> str:
