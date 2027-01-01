@@ -105,9 +105,15 @@ PII_PATTERNS = {
             \+1{_GAP}?\(?\d{{3}}\)?{_GAP}?\d{{3}}{_GAP}?\d{{4}}  # The plus sign says what it is
             |
             \+(?:  # Another country code, then a space or hyphen: +44 20 7946 0958
-                [2-9]\d{{2}}[\ -](?:[\ -]?\d){{7,12}}  # Three-digit country code: at most 15 digits in all
+                # A match may not end in a separated year, unless the digits before the year
+                # are too few to be a number on their own.
+                [2-9]\d{{2}}[\ -](?:[\ -]?\d){{6,12}}(?<![ -](?:19|20)\d\d)  # Three-digit country code: at most 15 digits in all
                 |
-                [2-9]\d?[\ -](?:[\ -]?\d){{7,13}}  # One- or two-digit country code
+                [2-9]\d{{2}}[\ -](?:[\ -]?\d){{2,5}}[ -](?:19|20)\d\d
+                |
+                [2-9]\d?[\ -](?:[\ -]?\d){{7,13}}(?<![ -](?:19|20)\d\d)  # One- or two-digit country code
+                |
+                [2-9]\d?[\ -](?:[\ -]?\d){{3,6}}[ -](?:19|20)\d\d
             )
             |
             (?:1{_GAP}?)?            # Optional country code
