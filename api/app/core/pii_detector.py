@@ -104,7 +104,11 @@ PII_PATTERNS = {
         (?:
             \+1{_GAP}?\(?\d{{3}}\)?{_GAP}?\d{{3}}{_GAP}?\d{{4}}  # The plus sign says what it is
             |
-            \+[2-9]\d{{0,2}}[\ -](?:[\ -]?\d){{7,13}}  # Another country code, then a space: +44 20 7946 0958
+            \+(?:  # Another country code, then a space or hyphen: +44 20 7946 0958
+                [2-9]\d{{2}}[\ -](?:[\ -]?\d){{7,12}}  # Three-digit country code: at most 15 digits in all
+                |
+                [2-9]\d?[\ -](?:[\ -]?\d){{7,13}}  # One- or two-digit country code
+            )
             |
             (?:1{_GAP}?)?            # Optional country code
             \(?\d{{3}}\)?           # Area code
@@ -221,7 +225,7 @@ def _emails(text: str, pattern: re.Pattern[str]) -> Iterator[re.Match[str]]:
 # separated. An IP has two dots around an octet, a date two slashes or
 # dashes around a month or day. A phone number with another country code
 # starts with a plus. Take nearby signs together in dense tables.
-_NUMBER_SIGN = re.compile(r"(?:\d(?:\d[-.\s]?\d{4}|\.\d{1,3}\.|[-/]\d{1,2}[-/])|\+[2-9]\d).{0,64}", re.DOTALL)
+_NUMBER_SIGN = re.compile(r"(?:\d(?:\d[-.\s]?\d{4}|\.\d{1,3}\.|[-/]\d{1,2}[-/])|\+[2-9](?:\d|[ -])).{0,64}", re.DOTALL)
 
 
 def _number_ranges(text: str) -> list[tuple[int, int]]:
@@ -329,7 +333,7 @@ def _phone_context_ok(text: str, start: int, value: str) -> bool:
 # "version" plus two spaces. tests/test_pii_stream_redaction.py checks these
 # numbers against the compiled patterns.
 PII_MAX_MATCH_LEN = {
-    PIIType.PHONE: 31,
+    PIIType.PHONE: 30,
     PIIType.SSN: 11,
     PIIType.CREDIT_CARD: 19,
     PIIType.IP_ADDRESS: 15,
@@ -962,7 +966,7 @@ def redact_text(
 
 
 # Raise this when anything but the patterns changes what ``mask_texts`` or ``redact_text`` hides. A test says when to think of it.
-MASKING_VERSION = 5
+MASKING_VERSION = 6
 
 
 def masking_rules() -> str:
