@@ -972,7 +972,7 @@ def redact_text(
 
 
 # Raise this when anything but the patterns changes what ``mask_texts`` or ``redact_text`` hides. A test says when to think of it.
-MASKING_VERSION = 6
+MASKING_VERSION = 7
 
 
 def masking_rules() -> str:

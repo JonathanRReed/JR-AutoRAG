@@ -1316,8 +1316,14 @@ def test_a_change_of_the_masking_is_noticed() -> None:
         pii_detector.left_beside_filtered))
     code += repr((pii_detector._NUMBER_SIGN, pii_detector._BEFORE_AT, pii_detector._BOUNDARY, pii_detector._JOINED_EMAIL, pii_detector._UNDERSCORES, pii_detector._DIGITS_BEFORE, pii_detector._DIGITS_AFTER,
                   pii_detector._ESCAPED_BREAK, pii_detector._WRITTEN_SSN, pii_detector._IP_BAD_BEFORE, pii_detector._IP_BAD_AFTER))
-    assert (pii_detector.MASKING_VERSION, hashlib.sha256(code.encode()).hexdigest()[:12]) == (6, "871a68c506c0"), \
+    assert (pii_detector.MASKING_VERSION, hashlib.sha256(code.encode()).hexdigest()[:12]) == (7, "871a68c506c0"), \
         "If mask_texts hides something else now, raise MASKING_VERSION. Then put the new digest here."
+
+
+def test_the_masking_version_names_the_current_rules() -> None:
+    """A change to the patterns or to MASKING_VERSION gives ``masking_rules`` another name. Pin both, so a change to either is seen here."""
+    assert (pii_detector.MASKING_VERSION, pii_detector.masking_rules()) == (7, "7 a5b92c137583"), \
+        "If the patterns or MASKING_VERSION changed, put the new MASKING_VERSION and masking_rules() here."
 
 
 @pytest.mark.parametrize("text", [
